@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKIP_APT=false
 SKIP_SYNC=false
+SKIP_FONT=false
 USE_COPY=false
 CUDA_ARCH_OVERRIDE=""
 CUDA_PATH_OVERRIDE=""
@@ -17,6 +18,7 @@ Reproduce the C++ / CUDA Neovim IDE (LSP, DAP/cuda-gdb, static analysis & CUDA k
 Options:
   --skip-apt            Skip apt package installation (e.g. non-Debian or already installed)
   --skip-sync           Skip headless Lazy plugin & Mason tool sync
+  --skip-font           Skip installing JetBrainsMono Nerd Font
   --copy                Copy config files instead of symlinking them to this repo
   --cuda-arch <sm_XX>   Override auto-detected GPU arch (e.g. sm_89, sm_90, sm_61)
   --cuda-path <path>    Override auto-detected CUDA toolkit path (e.g. /usr/local/cuda)
@@ -28,6 +30,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-apt) SKIP_APT=true; shift ;;
     --skip-sync) SKIP_SYNC=true; shift ;;
+    --skip-font) SKIP_FONT=true; shift ;;
     --copy) USE_COPY=true; shift ;;
     --cuda-arch) CUDA_ARCH_OVERRIDE="$2"; shift 2 ;;
     --cuda-path) CUDA_PATH_OVERRIDE="$2"; shift 2 ;;
@@ -165,7 +168,32 @@ sed \
 
 log "Rendered ~/.config/clangd/config.yaml (CUDA_PATH=$CUDA_PATH_DETECTED, CUDA_ARCH=$CUDA_ARCH_DETECTED, CUDA_INCLUDE=$CUDA_INCLUDE_DETECTED)"
 
-# 4. Sync Neovim plugins, Treesitter grammars, and Mason debug adapters / LSPs
+# 4. Install JetBrainsMono Nerd Font for terminal icons (if not already installed)
+if [[ "$SKIP_FONT" == false ]]; then
+  FONT_DIR="$HOME/.local/share/fonts/JetBrainsMonoNerdFont"
+  if [[ ! -d "$FONT_DIR" ]] || [[ -z "$(ls -A "$FONT_DIR" 2>/dev/null)" ]]; then
+    log "Installing JetBrainsMono Nerd Font to $FONT_DIR..."
+    mkdir -p "$FONT_DIR"
+    TMP_ZIP="$(mktemp --suffix=.zip)"
+    if curl -fsSL -L "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip" -o "$TMP_ZIP"; then
+      unzip -oq "$TMP_ZIP" "*.ttf" -d "$FONT_DIR"
+      rm -f "$TMP_ZIP"
+      command -v fc-cache >/dev/null 2>&1 && fc-cache -f "$HOME/.local/share/fonts" || true
+      # Configure Linux Mint Velocitty terminal automatically if present
+      if command -v gsettings >/dev/null 2>&1 && gsettings list-schemas 2>/dev/null | grep -qx 'org.x.velocitty'; then
+        gsettings set org.x.velocitty use-system-font false || true
+        gsettings set org.x.velocitty font 'JetBrainsMono Nerd Font 11' || true
+      fi
+    else
+      rm -f "$TMP_ZIP"
+      warn "Could not download JetBrainsMono Nerd Font; install manually or set vim.g.have_nerd_font = false."
+    fi
+  else
+    log "JetBrainsMono Nerd Font already installed."
+  fi
+fi
+
+# 5. Sync Neovim plugins, Treesitter grammars, and Mason debug adapters / LSPs
 if [[ "$SKIP_SYNC" == false ]]; then
   if command -v nvim >/dev/null 2>&1; then
     log "Syncing Lazy plugins and Treesitter parsers..."
