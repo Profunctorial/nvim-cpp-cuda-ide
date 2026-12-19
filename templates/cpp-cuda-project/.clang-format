@@ -2,9 +2,9 @@
 BasedOnStyle: LLVM
 Language: Cpp
 Standard: c++20
-ColumnLimit: 100
-IndentWidth: 2
-TabWidth: 2
+ColumnLimit: 120
+IndentWidth: 4
+TabWidth: 4
 UseTab: Never
 PointerAlignment: Left
 ReferenceAlignment: Left
@@ -15,7 +15,7 @@ AllowShortLoopsOnASingleLine: false
 IncludeBlocks: Preserve
 SortIncludes: CaseSensitive
 NamespaceIndentation: None
-AccessModifierOffset: -2
+AccessModifierOffset: -4
 ConstructorInitializerIndentWidth: 4
 ContinuationIndentWidth: 4
 Cpp11BracedListStyle: true
