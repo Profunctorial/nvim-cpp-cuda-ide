@@ -1,0 +1,16 @@
+# Build artifacts
+build/
+compile_commands.json
+.cache/
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+*.fatbin
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+*~

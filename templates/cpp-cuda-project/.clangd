@@ -1,0 +1,5 @@
+# Project-local clangd configuration (supplements ~/.config/clangd/config.yaml)
+CompileFlags:
+  CompilationDatabase: .
+  Add:
+    - -Iinclude

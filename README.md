@@ -41,6 +41,10 @@ cd ~/nvim-cpp-cuda-ide
 .
 ├── install.sh                         # One-command reproducible installer
 ├── KEYBINDINGS.md                     # Complete keybinding & custom command reference
+├── scripts/
+│   └── new-cpp-cuda-project           # CLI scaffolder (installed to ~/.local/bin)
+├── templates/
+│   └── cpp-cuda-project/              # Ready-to-use C++20/CUDA starter project template
 ├── nvim/
 │   ├── init.lua                       # Kickstart core: options, CUDA ft, Telescope, Treesitter, Which-Key, Mini
 │   ├── lazy-lock.json                 # Pinned plugin revisions
@@ -67,6 +71,31 @@ cd ~/nvim-cpp-cuda-ide
   - **PTX & Inline-Source SASS Disassembly Viewers** (`nvcc --ptx`, `nvdisasm -gi -c`).
   - **NVIDIA `compute-sanitizer` Suite** (`memcheck`, `racecheck`, `initcheck`, `synccheck`).
   - **CMake IDE Integration** (`cmake-tools.nvim`) & **`bear`** for non-CMake `compile_commands.json` generation.
+
+---
+
+## Starter C++ / CUDA Project Template
+
+A complete, ready-to-build C++20 + CUDA project template lives in [`templates/cpp-cuda-project/`](./templates/cpp-cuda-project/) with:
+- `CMakeLists.txt` + `CMakePresets.json` (`debug` with `-G`, `relwithdebinfo` with `-O3 -lineinfo`, `release`, and host `asan` + UBSan, auto-linking `compile_commands.json`)
+- `.clangd`, `.clang-tidy`, `.clang-format`, `.gitignore`, and a convenience `Makefile`
+- Starter `include/kernels.cuh`, `src/kernels.cu`, and `src/main.cpp` with `CUDA_CHECK`
+
+### Create a new project locally (after `./install.sh`)
+```bash
+new-cpp-cuda-project my_kernel --configure
+cd my_kernel
+make run
+nvim src/kernels.cu
+```
+
+### Or copy just the template on any machine
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/Profunctorial/nvim-cpp-cuda-ide.git my_kernel
+cd my_kernel
+git sparse-checkout set templates/cpp-cuda-project
+mv templates/cpp-cuda-project/* templates/cpp-cuda-project/.[!.]* . && rm -rf templates .git
+```
 
 ---
 

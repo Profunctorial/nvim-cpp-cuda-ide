@@ -114,6 +114,8 @@ install_target() {
 install_target "$REPO_DIR/nvim" "$HOME/.config/nvim"
 install_target "$REPO_DIR/config/.clang-tidy" "$HOME/.clang-tidy"
 install_target "$REPO_DIR/config/.clang-format" "$HOME/.clang-format"
+chmod +x "$REPO_DIR/scripts/new-cpp-cuda-project"
+install_target "$REPO_DIR/scripts/new-cpp-cuda-project" "$HOME/.local/bin/new-cpp-cuda-project"
 
 # 3. Auto-detect CUDA path & GPU compute capability for ~/.config/clangd/config.yaml
 detect_cuda_path() {
