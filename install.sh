@@ -53,6 +53,7 @@ if [[ "$SKIP_APT" == false ]]; then
     $SUDO apt-get update -qq
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
       neovim \
+      alacritty \
       clangd \
       clang-tidy \
       clang-format \
@@ -117,6 +118,7 @@ install_target() {
 install_target "$REPO_DIR/nvim" "$HOME/.config/nvim"
 install_target "$REPO_DIR/config/.clang-tidy" "$HOME/.clang-tidy"
 install_target "$REPO_DIR/config/.clang-format" "$HOME/.clang-format"
+install_target "$REPO_DIR/config/alacritty/alacritty.toml" "$HOME/.config/alacritty/alacritty.toml"
 chmod +x "$REPO_DIR/scripts/new-cpp-cuda-project"
 install_target "$REPO_DIR/scripts/new-cpp-cuda-project" "$HOME/.local/bin/new-cpp-cuda-project"
 

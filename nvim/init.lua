@@ -92,12 +92,16 @@ vim.api.nvim_create_autocmd('TextYankPost', {
   end,
 })
 
--- Ensure proper commentstring for CUDA buffers
+-- Ensure proper commentstring and 4-space indentation for C/C++/CUDA buffers
 vim.api.nvim_create_autocmd('FileType', {
   pattern = { 'c', 'cpp', 'cuda' },
   group = vim.api.nvim_create_augroup('cpp-cuda-settings', { clear = true }),
   callback = function()
     vim.bo.commentstring = '// %s'
+    vim.bo.expandtab = true
+    vim.bo.shiftwidth = 4
+    vim.bo.tabstop = 4
+    vim.bo.softtabstop = 4
   end,
 })
 
@@ -114,9 +118,6 @@ vim.opt.rtp:prepend(lazypath)
 
 -- [[ Configure and install plugins ]]
 require('lazy').setup({
-  -- Detect tabstop and shiftwidth automatically
-  'NMAC427/guess-indent.nvim',
-
   -- Git signs in the gutter + hunk actions
   {
     'lewis6991/gitsigns.nvim',
@@ -247,18 +248,16 @@ require('lazy').setup({
     },
   },
 
-  -- Colorscheme (TokyoNight)
+  -- Colorscheme: Custom NVIDIA C++/CUDA theme (colors/nvidia.lua)
+  -- TokyoNight remains installed if you ever want to switch via :colorscheme tokyonight-night
   {
     'folke/tokyonight.nvim',
-    priority = 1000,
-    config = function()
-      require('tokyonight').setup {
-        styles = {
-          comments = { italic = false },
-        },
-      }
-      vim.cmd.colorscheme 'tokyonight-night'
-    end,
+    lazy = true,
+    opts = {
+      styles = {
+        comments = { italic = false },
+      },
+    },
   },
 
   -- Highlight TODO / FIXME / PERF / HACK / NOTE in comments
@@ -351,3 +350,6 @@ require('lazy').setup({
     },
   },
 })
+
+-- Activate custom NVIDIA C++/CUDA colorscheme
+vim.cmd.colorscheme 'nvidia'

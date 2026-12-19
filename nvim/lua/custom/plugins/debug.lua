@@ -133,10 +133,16 @@ return {
         },
       }
 
-      -- Breakpoint & current-line visual signs
-      vim.api.nvim_set_hl(0, 'DapBreak', { fg = '#f7768e' })
-      vim.api.nvim_set_hl(0, 'DapStop', { fg = '#e0af68' })
-      vim.api.nvim_set_hl(0, 'DapStoppedLine', { bg = '#2e3440' })
+      -- Breakpoint & current-line visual signs (respect active colorscheme if defined)
+      if vim.tbl_isempty(vim.api.nvim_get_hl(0, { name = 'DapBreak' })) then
+        vim.api.nvim_set_hl(0, 'DapBreak', { fg = '#F85149' })
+      end
+      if vim.tbl_isempty(vim.api.nvim_get_hl(0, { name = 'DapStop' })) then
+        vim.api.nvim_set_hl(0, 'DapStop', { fg = '#A9F030' })
+      end
+      if vim.tbl_isempty(vim.api.nvim_get_hl(0, { name = 'DapStoppedLine' })) then
+        vim.api.nvim_set_hl(0, 'DapStoppedLine', { bg = '#1F2F12' })
+      end
 
       local bp_icons = vim.g.have_nerd_font and {
         Breakpoint = '●',

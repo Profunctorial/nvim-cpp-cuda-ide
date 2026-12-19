@@ -22,40 +22,242 @@ return {
     config = function()
       local lint = require 'lint'
 
-      -- Configure cppcheck for C/C++ and a CUDA-aware variant for .cu/.cuh
-      local cppcheck = lint.linters.cppcheck
-      cppcheck.args = {
-        '--enable=warning,style,performance,portability',
-        '--inconclusive',
-        '--language=c++',
-        '--std=c++20',
-        '--inline-suppr',
-        '--suppress=missingIncludeSystem',
-        '--suppress=unmatchedSuppression',
-        '--template={file}:{line}:{column}: [{id}] {severity}: {message}',
-        function()
-          return vim.api.nvim_buf_get_name(0)
-        end,
-      }
+      -- =====================================================================
+      -- Helper Utilities: compile_commands.json Flag Extraction & CUDA Paths
+      -- =====================================================================
+      local function find_compile_commands(file)
+        local start_dir = (file and file ~= '' and vim.fs.dirname(file)) or vim.fn.expand '%:p:h'
+        local found = vim.fs.find('compile_commands.json', {
+          upward = true,
+          path = start_dir,
+        })
+        return found[1]
+      end
 
+      -- Split a shell command string (from compile_commands.json) into tokens
+      local function split_shell_args(cmd_str)
+        local args = {}
+        local i, len = 1, #cmd_str
+        while i <= len do
+          while i <= len and cmd_str:sub(i, i):match '%s' do
+            i = i + 1
+          end
+          if i > len then
+            break
+          end
+          local buf = {}
+          local quote = nil
+          while i <= len do
+            local ch = cmd_str:sub(i, i)
+            if quote then
+              if ch == quote then
+                quote = nil
+              elseif ch == '\\' and quote == '"' and i < len then
+                i = i + 1
+                table.insert(buf, cmd_str:sub(i, i))
+              else
+                table.insert(buf, ch)
+              end
+            else
+              if ch:match '%s' then
+                break
+              elseif ch == '"' or ch == "'" then
+                quote = ch
+              elseif ch == '\\' and i < len then
+                i = i + 1
+                table.insert(buf, cmd_str:sub(i, i))
+              else
+                table.insert(buf, ch)
+              end
+            end
+            i = i + 1
+          end
+          if #buf > 0 then
+            table.insert(args, table.concat(buf))
+          end
+        end
+        return args
+      end
+
+      local function resolve_path(base_dir, p)
+        if not p or p == '' then
+          return p
+        end
+        if p:sub(1, 1) == '/' then
+          return p
+        end
+        return vim.fs.normalize(base_dir .. '/' .. p)
+      end
+
+      --- Extract -I, -isystem, -D, and -std= flags for `file` from compile_commands.json
+      --- (with fallback to <project_root>/include if present).
+      ---@return { includes: string[], defines: string[], std: string|nil, cdb_path: string|nil }
+      local function get_project_flags(file)
+        local res = { includes = {}, defines = {}, std = nil, cdb_path = nil }
+        local seen_inc, seen_def = {}, {}
+
+        local function add_inc(flag, dir)
+          if not dir or dir == '' then
+            return
+          end
+          local key = flag .. ':' .. dir
+          if not seen_inc[key] then
+            seen_inc[key] = true
+            if flag == '-I' then
+              table.insert(res.includes, '-I' .. dir)
+            else
+              table.insert(res.includes, flag)
+              table.insert(res.includes, dir)
+            end
+          end
+        end
+
+        local function add_def(d)
+          if d and d ~= '' and not seen_def[d] then
+            seen_def[d] = true
+            table.insert(res.defines, '-D' .. d)
+          end
+        end
+
+        local real_file = (file and file ~= '' and (vim.uv.fs_realpath(file) or file)) or ''
+        local cc = find_compile_commands(file)
+        res.cdb_path = cc
+
+        if cc and vim.fn.filereadable(cc) == 1 then
+          local ok, entries = pcall(vim.json.decode, table.concat(vim.fn.readfile(cc), '\n'))
+          if ok and type(entries) == 'table' then
+            local matched = {}
+            for _, entry in ipairs(entries) do
+              local ef = entry.file or ''
+              if ef ~= '' then
+                local real_ef = vim.uv.fs_realpath(ef) or ef
+                if real_ef == real_file or ef == file then
+                  table.insert(matched, entry)
+                end
+              end
+            end
+            -- For header files (.h/.hpp/.cuh) or newly created files not yet in CDB, merge all entries' includes/defines
+            local source_entries = (#matched > 0) and matched or entries
+            for _, entry in ipairs(source_entries) do
+              local base_dir = entry.directory or vim.fs.dirname(cc)
+              local tokens = entry.arguments or (entry.command and split_shell_args(entry.command)) or {}
+              local idx = 1
+              while idx <= #tokens do
+                local tok = tokens[idx]
+                if tok == '-I' and tokens[idx + 1] then
+                  add_inc('-I', resolve_path(base_dir, tokens[idx + 1]))
+                  idx = idx + 1
+                elseif tok:match '^%-I.+' then
+                  add_inc('-I', resolve_path(base_dir, tok:sub(3)))
+                elseif tok == '-isystem' and tokens[idx + 1] then
+                  add_inc('-isystem', resolve_path(base_dir, tokens[idx + 1]))
+                  idx = idx + 1
+                elseif tok:match '^%-isystem=.+' then
+                  add_inc('-isystem', resolve_path(base_dir, tok:sub(10)))
+                elseif tok == '-D' and tokens[idx + 1] then
+                  add_def(tokens[idx + 1])
+                  idx = idx + 1
+                elseif tok:match '^%-D.+' then
+                  add_def(tok:sub(3))
+                elseif tok:match '^%-std=.+' and not res.std then
+                  res.std = tok
+                end
+                idx = idx + 1
+              end
+            end
+          end
+        end
+
+        -- Always check for a nearby include/ directory as fallback
+        local root = cc and vim.fs.dirname(cc)
+          or vim.fs.root(file ~= '' and file or vim.fn.getcwd(), { 'CMakeLists.txt', '.git', '.clangd' })
+          or vim.fn.getcwd()
+        if root then
+          local inc_dir = root .. '/include'
+          if vim.fn.isdirectory(inc_dir) == 1 then
+            add_inc('-I', inc_dir)
+          end
+        end
+
+        return res
+      end
+
+      -- Detect CUDA installation path (/usr/local/cuda on NVIDIA official, /usr/lib/cuda on Debian/Ubuntu apt)
+      local function get_cuda_path()
+        local candidates = {
+          vim.env.CUDA_HOME or '',
+          vim.env.CUDA_PATH or '',
+          '/usr/local/cuda',
+          '/usr/lib/cuda',
+        }
+        for _, candidate in ipairs(candidates) do
+          if candidate ~= '' and vim.fn.isdirectory(candidate) == 1 then
+            return candidate
+          end
+        end
+        return '/usr/lib/cuda'
+      end
+
+      -- Detect GPU compute capability once (falls back to sm_61 / CUDA_ARCH env var)
+      local cached_cuda_arch = nil
+      local function get_cuda_arch()
+        if vim.env.CUDA_ARCH and vim.env.CUDA_ARCH ~= '' then
+          return vim.env.CUDA_ARCH
+        end
+        if cached_cuda_arch then
+          return cached_cuda_arch
+        end
+        local out = vim.fn.system 'nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null'
+        local cap = out and out:match '(%d+%.%d+)'
+        if cap then
+          cached_cuda_arch = 'sm_' .. cap:gsub('%.', '')
+        else
+          cached_cuda_arch = 'sm_61'
+        end
+        return cached_cuda_arch
+      end
+
+      -- =====================================================================
+      -- Live cppcheck Linter via nvim-lint (C/C++ and CUDA-aware variant)
+      -- =====================================================================
+      local base_cppcheck = lint.linters.cppcheck
+
+      local function make_cppcheck_linter(is_cuda)
+        return function()
+          local l = vim.deepcopy(base_cppcheck)
+          local file = vim.api.nvim_buf_get_name(0)
+          local flags = get_project_flags(file)
+          local args = {
+            '--enable=warning,style,performance,portability',
+            '--inconclusive',
+            '--language=c++',
+            '--std=c++20',
+            '--inline-suppr',
+            '--suppress=missingIncludeSystem',
+            '--suppress=unmatchedSuppression',
+          }
+          if is_cuda then
+            table.insert(args, '--suppress=syntaxError')
+            table.insert(args, '--suppress=shiftTooManyBits')
+          end
+          for _, inc in ipairs(flags.includes) do
+            if inc:match '^%-I' then
+              table.insert(args, inc)
+            end
+          end
+          for _, def in ipairs(flags.defines) do
+            table.insert(args, def)
+          end
+          table.insert(args, '--template={file}:{line}:{column}: [{id}] {severity}: {message}')
+          table.insert(args, file)
+          l.args = args
+          return l
+        end
+      end
+
+      lint.linters.cppcheck = make_cppcheck_linter(false)
       -- CUDA files use <<<grid, block>>> launch syntax which cppcheck can misread as bit-shifts
-      local cppcheck_cuda = vim.deepcopy(cppcheck)
-      cppcheck_cuda.args = {
-        '--enable=warning,style,performance,portability',
-        '--inconclusive',
-        '--language=c++',
-        '--std=c++20',
-        '--inline-suppr',
-        '--suppress=missingIncludeSystem',
-        '--suppress=unmatchedSuppression',
-        '--suppress=syntaxError',
-        '--suppress=shiftTooManyBits',
-        '--template={file}:{line}:{column}: [{id}] {severity}: {message}',
-        function()
-          return vim.api.nvim_buf_get_name(0)
-        end,
-      }
-      lint.linters.cppcheck_cuda = cppcheck_cuda
+      lint.linters.cppcheck_cuda = make_cppcheck_linter(true)
 
       lint.linters_by_ft = {
         c = { 'cppcheck' },
@@ -84,6 +286,17 @@ return {
       -- Helper Utilities for Analysis Output (Scratch Splits & Quickfix)
       -- =====================================================================
       local function open_scratch(title, lines, ft)
+        -- Reuse existing scratch window if one with the same title is already open
+        for _, win in ipairs(vim.api.nvim_list_wins()) do
+          local b = vim.api.nvim_win_get_buf(win)
+          if vim.bo[b].buftype == 'nofile' and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(b), ':t') == title then
+            vim.api.nvim_set_current_win(win)
+            vim.bo[b].modifiable = true
+            vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
+            vim.bo[b].modifiable = false
+            return
+          end
+        end
         vim.cmd 'vnew'
         local buf = vim.api.nvim_get_current_buf()
         vim.bo[buf].buftype = 'nofile'
@@ -97,43 +310,6 @@ return {
         end
         vim.bo[buf].modifiable = false
         vim.keymap.set('n', 'q', '<cmd>close<cr>', { buffer = buf, silent = true, desc = 'Close scratch window' })
-      end
-
-      local function find_compile_commands()
-        local found = vim.fs.find('compile_commands.json', {
-          upward = true,
-          path = vim.fn.expand '%:p:h',
-        })
-        return found[1]
-      end
-
-      -- Detect CUDA installation path (/usr/local/cuda on NVIDIA official, /usr/lib/cuda on Debian/Ubuntu apt)
-      local function get_cuda_path()
-        for _, candidate in ipairs { vim.env.CUDA_HOME, vim.env.CUDA_PATH, '/usr/local/cuda', '/usr/lib/cuda' } do
-          if candidate and candidate ~= '' and vim.fn.isdirectory(candidate) == 1 then
-            return candidate
-          end
-        end
-        return '/usr/local/cuda'
-      end
-
-      -- Detect GPU compute capability once (falls back to sm_80 / CUDA_ARCH env var)
-      local cached_cuda_arch = nil
-      local function get_cuda_arch()
-        if vim.env.CUDA_ARCH and vim.env.CUDA_ARCH ~= '' then
-          return vim.env.CUDA_ARCH
-        end
-        if cached_cuda_arch then
-          return cached_cuda_arch
-        end
-        local out = vim.fn.system 'nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null'
-        local cap = out and out:match '(%d+%.%d+)'
-        if cap then
-          cached_cuda_arch = 'sm_' .. cap:gsub('%.', '')
-        else
-          cached_cuda_arch = 'sm_61'
-        end
-        return cached_cuda_arch
       end
 
       local function run_to_quickfix(title, cmd, efm)
@@ -158,11 +334,31 @@ return {
             if #valid > 0 then
               vim.cmd 'Trouble qflist open'
               vim.notify(string.format('%s: %d finding(s)', title, #valid), vim.log.levels.WARN)
+            elseif res.code == 0 then
+              vim.notify(title .. ': No issues found!', vim.log.levels.INFO)
             else
               open_scratch(title .. ' Output', lines, 'text')
             end
           end)
         end)
+      end
+
+      -- Build clang-compatible compiler flags for a file (stripping NVCC-only flags on .cu/.cuh)
+      local function build_clang_flags(file)
+        local flags = get_project_flags(file)
+        local args = { flags.std or '-std=c++20' }
+        if file:match '%.cuh?$' then
+          vim.list_extend(args, {
+            '-x', 'cuda',
+            '--cuda-path=' .. get_cuda_path(),
+            '--cuda-gpu-arch=' .. get_cuda_arch(),
+            '-I/usr/include',
+            '-Wno-unknown-cuda-version',
+          })
+        end
+        vim.list_extend(args, flags.includes)
+        vim.list_extend(args, flags.defines)
+        return args, flags
       end
 
       -- =====================================================================
@@ -173,24 +369,18 @@ return {
         if file == '' then
           return
         end
-        local cc = find_compile_commands()
         local cmd = { 'clang-tidy', file }
-        if cc then
+        local clang_args, flags = build_clang_flags(file)
+        -- For CUDA files, bypass -p because compile_commands.json contains NVCC-only flags
+        -- (--generate-code, -Xcompiler, -G, -forward-unknown-to-host-compiler) that clang-tidy rejects.
+        if not file:match '%.cuh?$' and flags.cdb_path then
           table.insert(cmd, '-p')
-          table.insert(cmd, vim.fs.dirname(cc))
+          table.insert(cmd, vim.fs.dirname(flags.cdb_path))
         else
           table.insert(cmd, '--')
-          if file:match '%.cuh?$' then
-            vim.list_extend(cmd, {
-              '-x', 'cuda',
-              '--cuda-path=' .. get_cuda_path(),
-              '--cuda-gpu-arch=' .. get_cuda_arch(),
-              '-I/usr/include',
-              '-Wno-unknown-cuda-version',
-              '-std=c++20',
-            })
-          else
-            vim.list_extend(cmd, { '-std=c++20', '-Wall', '-Wextra' })
+          vim.list_extend(cmd, clang_args)
+          if not file:match '%.cuh?$' then
+            vim.list_extend(cmd, { '-Wall', '-Wextra' })
           end
         end
         run_to_quickfix('clang-tidy', cmd, '%f:%l:%c: %t%*[^:]: %m')
@@ -200,22 +390,32 @@ return {
       -- 2. Project-wide cppcheck
       -- =====================================================================
       vim.api.nvim_create_user_command('CppcheckProject', function()
-        local cc = find_compile_commands()
+        local file = vim.fn.expand '%:p'
+        local flags = get_project_flags(file)
+        local root = flags.cdb_path and vim.fs.dirname(flags.cdb_path) or vim.fn.getcwd()
         local cmd = {
           'cppcheck',
           '--enable=warning,style,performance,portability,information',
           '--inconclusive',
+          '--language=c++',
+          '--std=c++20',
           '--inline-suppr',
           '--suppress=missingIncludeSystem',
           '--suppress=unmatchedSuppression',
+          '--suppress=syntaxError',
+          '--suppress=shiftTooManyBits',
           '--template={file}:{line}:{column}: {severity}: [{id}] {message}',
         }
-        if cc then
-          table.insert(cmd, '--project=' .. cc)
-        else
-          table.insert(cmd, '--std=c++20')
-          table.insert(cmd, vim.fn.getcwd())
+        for _, inc in ipairs(flags.includes) do
+          if inc:match '^%-I' then
+            table.insert(cmd, inc)
+          end
         end
+        for _, def in ipairs(flags.defines) do
+          table.insert(cmd, def)
+        end
+        -- Exclude build/ and .cache/ directories
+        vim.list_extend(cmd, { '-i', root .. '/build', '-i', root .. '/.cache', root })
         run_to_quickfix('cppcheck', cmd, '%f:%l:%c: %t%*[^:]: %m')
       end, { desc = 'Run project-wide cppcheck static analysis' })
 
@@ -227,22 +427,14 @@ return {
         if file == '' then
           return
         end
+        local clang_args = build_clang_flags(file)
         local cmd = {
           'clang++',
           '--analyze',
           '-Xanalyzer', '-analyzer-output=text',
           '-Xanalyzer', '-analyzer-checker=core,cplusplus,deadcode,unix,security,optin.performance',
-          '-std=c++20',
         }
-        if file:match '%.cuh?$' then
-          vim.list_extend(cmd, {
-            '-x', 'cuda',
-            '--cuda-path=' .. get_cuda_path(),
-            '--cuda-gpu-arch=' .. get_cuda_arch(),
-            '-I/usr/include',
-            '-Wno-unknown-cuda-version',
-          })
-        end
+        vim.list_extend(cmd, clang_args)
         table.insert(cmd, file)
         table.insert(cmd, '-o')
         table.insert(cmd, '/tmp/nvim_clang_analyze.plist')
@@ -265,16 +457,9 @@ return {
           vim.notify('include-what-you-use not found in PATH', vim.log.levels.ERROR)
           return
         end
-        local cmd = { iwyu_bin, '-std=c++20' }
-        if file:match '%.cuh?$' then
-          vim.list_extend(cmd, {
-            '-x', 'cuda',
-            '--cuda-path=' .. get_cuda_path(),
-            '--cuda-gpu-arch=' .. get_cuda_arch(),
-            '-I/usr/include',
-            '-Wno-unknown-cuda-version',
-          })
-        end
+        local clang_args = build_clang_flags(file)
+        local cmd = { iwyu_bin }
+        vim.list_extend(cmd, clang_args)
         table.insert(cmd, file)
         vim.notify('Running Include-What-You-Use...', vim.log.levels.INFO)
         vim.system(cmd, { text = true }, function(res)
@@ -284,6 +469,14 @@ return {
           end)
         end)
       end, { desc = 'Run include-what-you-use on current file' })
+
+      -- Helper to append extracted project -I / -isystem / -D / -std flags to nvcc
+      local function append_nvcc_project_flags(cmd, file)
+        local flags = get_project_flags(file)
+        table.insert(cmd, flags.std or '-std=c++20')
+        vim.list_extend(cmd, flags.includes)
+        vim.list_extend(cmd, flags.defines)
+      end
 
       -- =====================================================================
       -- 5. NVCC PTXAS Resource Usage & Register-Spill Inspector
@@ -302,9 +495,10 @@ return {
           '-O3',
           '-lineinfo',
           '--ptxas-options=-v',
-          '-c', file,
-          '-o', tmp_obj,
         }
+        append_nvcc_project_flags(cmd, file)
+        vim.list_extend(cmd, { '-c', file, '-o', tmp_obj })
+
         vim.notify('Inspecting PTXAS register/shared-mem/spill usage (' .. arch .. ')...', vim.log.levels.INFO)
         vim.system(cmd, { text = true }, function(res)
           vim.schedule(function()
@@ -333,7 +527,10 @@ return {
         end
         local arch = (opts.args ~= '' and opts.args) or get_cuda_arch()
         local tmp_ptx = '/tmp/nvim_kernel.ptx'
-        local cmd = { 'nvcc', '-arch=' .. arch, '-O3', '-lineinfo', '--ptx', file, '-o', tmp_ptx }
+        local cmd = { 'nvcc', '-arch=' .. arch, '-O3', '-lineinfo', '--ptx' }
+        append_nvcc_project_flags(cmd, file)
+        vim.list_extend(cmd, { file, '-o', tmp_ptx })
+
         vim.notify('Compiling PTX (' .. arch .. ')...', vim.log.levels.INFO)
         vim.system(cmd, { text = true }, function(res)
           vim.schedule(function()
@@ -356,8 +553,12 @@ return {
         end
         local arch = (opts.args ~= '' and opts.args) or get_cuda_arch()
         local tmp_cubin = '/tmp/nvim_kernel.cubin'
+        local cmd = { 'nvcc', '-arch=' .. arch, '-O3', '-lineinfo', '-cubin' }
+        append_nvcc_project_flags(cmd, file)
+        vim.list_extend(cmd, { file, '-o', tmp_cubin })
+
         vim.notify('Compiling cubin & dumping SASS (' .. arch .. ')...', vim.log.levels.INFO)
-        vim.system({ 'nvcc', '-arch=' .. arch, '-O3', '-lineinfo', '-cubin', file, '-o', tmp_cubin }, { text = true }, function(res)
+        vim.system(cmd, { text = true }, function(res)
           if res.code ~= 0 then
             vim.schedule(function()
               local err = vim.split((res.stderr or '') .. '\n' .. (res.stdout or ''), '\n')
