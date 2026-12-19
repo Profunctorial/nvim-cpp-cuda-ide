@@ -1,0 +1,87 @@
+# Global clangd configuration for C++20 & CUDA
+# Rendered by install.sh with auto-detected CUDA_PATH and CUDA_ARCH.
+# Project-local .clangd files override these settings.
+
+CompileFlags:
+  Remove:
+    # Strip NVCC-only flags that appear in CMake/Bear compile_commands.json
+    - -forward-unknown-to-host-compiler
+    - --forward-unknown-to-host-compiler
+    - --generate-code=*
+    - -gencode*
+    - -arch=*
+    - -Xcompiler*
+    - -Xptxas*
+    - -Xnvlink*
+    - -Xcudafe*
+    - -Xfatbin*
+    - --expt-relaxed-constexpr
+    - --expt-extended-lambda
+    - --extended-lambda
+    - -rdc=*
+    - --relocatable-device-code=*
+    - --use_fast_math
+    - -use_fast_math
+    - -lineinfo
+    - --generate-line-info
+    - -diag-suppress=*
+    - --diag_suppress=*
+    - -allow-unsupported-compiler
+    - --allow-unsupported-compiler
+    - -ccbin*
+    - --compiler-bindir*
+    - -maxrregcount=*
+    - --maxrregcount=*
+    - -res-usage
+    - --resource-usage
+    - -G
+    - -dc
+    - -dlink
+    - --options-file
+  Add:
+    - -Wall
+    - -Wextra
+
+Diagnostics:
+  ClangTidy:
+    FastCheckFilter: Loose
+  UnusedIncludes: Strict
+
+InlayHints:
+  Enabled: Yes
+  ParameterNames: Yes
+  DeducedTypes: Yes
+  Designators: Yes
+  BlockEnd: No
+
+Hover:
+  ShowAKA: Yes
+
+Completion:
+  AllScopes: Yes
+
+---
+# CUDA source files (.cu)
+If:
+  PathMatch: .*\.cu$
+CompileFlags:
+  Add:
+    - --cuda-path={{CUDA_PATH}}
+    - --cuda-gpu-arch={{CUDA_ARCH}}
+    - -I{{CUDA_INCLUDE}}
+    - -Wno-unknown-cuda-version
+    - -std=c++20
+
+---
+# CUDA header files (.cuh) — explicitly force CUDA language mode
+If:
+  PathMatch: .*\.cuh$
+CompileFlags:
+  Add:
+    - -x
+    - cuda
+    - --cuda-path={{CUDA_PATH}}
+    - --cuda-gpu-arch={{CUDA_ARCH}}
+    - -I{{CUDA_INCLUDE}}
+    - -Wno-unknown-cuda-version
+    - -std=c++20
