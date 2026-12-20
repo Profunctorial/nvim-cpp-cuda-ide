@@ -46,14 +46,20 @@ return {
       {
         '<leader>dB',
         function()
-          require('dap').set_breakpoint(vim.fn.input 'Breakpoint condition (e.g. threadIdx.x == 0): ')
+          local cond = vim.fn.input 'Breakpoint condition (e.g. threadIdx.x == 0): '
+          if cond ~= '' then
+            require('dap').set_breakpoint(cond)
+          end
         end,
         desc = '[D]ebug: Conditional [B]reakpoint',
       },
       {
         '<leader>dl',
         function()
-          require('dap').set_breakpoint(nil, nil, vim.fn.input 'Log point message: ')
+          local msg = vim.fn.input 'Log point message: '
+          if msg ~= '' then
+            require('dap').set_breakpoint(nil, nil, msg)
+          end
         end,
         desc = '[D]ebug: Set [L]ogpoint',
       },
@@ -82,7 +88,7 @@ return {
       { '<leader>dW', '<cmd>CudaWarps<cr>', desc = '[D]ebug CUDA: Info [W]arps' },
       { '<leader>dL', '<cmd>CudaLanes<cr>', desc = '[D]ebug CUDA: Info [L]anes' },
       { '<leader>dF', '<cmd>CudaFocus<cr>', desc = '[D]ebug CUDA: Switch [F]ocus (block/thread)' },
-      { '<leader>dM', '<cmd>CudaMemcheckToggle<cr>', desc = '[D]ebug CUDA: Toggle [M]emcheck' },
+      { '<leader>dM', '<cmd>CudaMemcheckToggle<cr>', desc = '[D]ebug CUDA: Run [M]emcheck (compute-sanitizer)' },
       { '<leader>dG', '<cmd>CudaGdbTerminal<cr>', desc = '[D]ebug CUDA: Interactive cuda-[G]db Terminal' },
     },
     config = function()
@@ -179,15 +185,24 @@ return {
       -- Debug Adapters
       -- =====================================================================
       local mason_bin = vim.fn.stdpath 'data' .. '/mason/bin/'
+      local cuda_dap_script = vim.fn.stdpath 'config' .. '/scripts/cuda_gdb_dap.py'
 
-      -- 1. cpptools (OpenDebugAD7) -> GDB/MI bridge used by cuda-gdb (and gdb)
+      -- 1. Dedicated CUDA-GDB DAP adapter (speaks GDB/MI2 directly to cuda-gdb,
+      --    preserving GPU kernel focus, stepping, locals, watches, and break_on_launch)
+      dap.adapters.cuda_gdb = {
+        type = 'executable',
+        command = 'python3',
+        args = { cuda_dap_script },
+      }
+
+      -- 2. cpptools (OpenDebugAD7) -> fallback GDB/MI bridge for host C++
       dap.adapters.cppdbg = {
         id = 'cppdbg',
         type = 'executable',
         command = mason_bin .. 'OpenDebugAD7',
       }
 
-      -- 2. codelldb -> Fast native LLDB adapter for C++
+      -- 3. codelldb -> Fast native LLDB adapter for C++
       dap.adapters.codelldb = {
         type = 'server',
         port = '${port}',
@@ -197,14 +212,14 @@ return {
         },
       }
 
-      -- 3. Native GNU GDB 17+ DAP (--interpreter=dap)
+      -- 4. Native GNU GDB 17+ DAP (--interpreter=dap)
       dap.adapters.gdb = {
         type = 'executable',
         command = 'gdb',
         args = { '--interpreter=dap', '--eval-command', 'set print pretty on' },
       }
 
-      -- 4. System LLVM lldb-dap
+      -- 5. System LLVM lldb-dap
       local lldb_dap_cmd = vim.fn.exepath 'lldb-dap'
       if lldb_dap_cmd == '' then
         lldb_dap_cmd = vim.fn.exepath 'lldb-dap-21'
@@ -217,12 +232,50 @@ return {
         }
       end
 
-      -- Helper to remember last debugged executable & arguments across launches
+      -- Helper to auto-detect newest built executable and remember last debugged binary
       local last_program = nil
       local last_args = ''
 
+      local function find_default_binary()
+        local cwd = vim.fn.getcwd()
+        local dirs = {
+          cwd .. '/build/debug',
+          cwd .. '/build/relwithdebinfo',
+          cwd .. '/build/release',
+          cwd .. '/build/asan',
+          cwd .. '/build',
+        }
+        local best_path, best_mtime = nil, -1
+        for _, dir in ipairs(dirs) do
+          if vim.fn.isdirectory(dir) == 1 then
+            for name, typ in vim.fs.dir(dir) do
+              if
+                typ == 'file'
+                and not name:match '%.[oa]$'
+                and not name:match '%.so'
+                and not name:match '%.txt$'
+                and not name:match '%.json$'
+                and not name:match '%.ninja$'
+                and not name:match '^%.'
+              then
+                local full = dir .. '/' .. name
+                local st = vim.uv.fs_stat(full)
+                if st and bit.band(st.mode, 73) ~= 0 then
+                  local mtime = st.mtime and st.mtime.sec or 0
+                  if mtime > best_mtime then
+                    best_mtime = mtime
+                    best_path = full
+                  end
+                end
+              end
+            end
+          end
+        end
+        return best_path or (cwd .. '/')
+      end
+
       local function pick_program()
-        local default_path = last_program or (vim.fn.getcwd() .. '/')
+        local default_path = last_program or find_default_binary()
         local prog = vim.fn.input('Path to executable: ', default_path, 'file')
         if prog and prog ~= '' then
           last_program = prog
@@ -241,24 +294,11 @@ return {
 
       local cuda_setup_base = {
         {
-          text = '-enable-pretty-printing',
-          description = 'Enable GDB pretty printing',
-          ignoreFailures = true,
-        },
-        {
           text = 'set cuda api_failures stop',
           description = 'Stop on CUDA API failures',
           ignoreFailures = true,
         },
       }
-
-      local cuda_setup_break_on_launch = vim.list_extend(vim.deepcopy(cuda_setup_base), {
-        {
-          text = 'set cuda break_on_launch application',
-          description = 'Break automatically when any application GPU kernel launches',
-          ignoreFailures = true,
-        },
-      })
 
       local cuda_gdb_path = vim.fn.exepath 'cuda-gdb'
       if cuda_gdb_path == '' then
@@ -271,35 +311,33 @@ return {
       local cuda_configs = {
         {
           name = 'CUDA: Launch with cuda-gdb (Host + GPU)',
-          type = 'cppdbg',
+          type = 'cuda_gdb',
           request = 'launch',
           program = pick_program,
           args = pick_args,
           cwd = '${workspaceFolder}',
           stopAtEntry = false,
-          MIMode = 'gdb',
           miDebuggerPath = cuda_gdb_path,
           setupCommands = cuda_setup_base,
         },
         {
           name = 'CUDA: Launch with cuda-gdb (Break on Kernel Launch)',
-          type = 'cppdbg',
+          type = 'cuda_gdb',
           request = 'launch',
           program = pick_program,
           args = pick_args,
           cwd = '${workspaceFolder}',
           stopAtEntry = false,
-          MIMode = 'gdb',
+          breakOnKernelLaunch = true,
           miDebuggerPath = cuda_gdb_path,
-          setupCommands = cuda_setup_break_on_launch,
+          setupCommands = cuda_setup_base,
         },
         {
           name = 'CUDA: Attach cuda-gdb to Process (e.g. Python/PyTorch/vLLM)',
-          type = 'cppdbg',
+          type = 'cuda_gdb',
           request = 'attach',
           program = pick_program,
           processId = require('dap.utils').pick_process,
-          MIMode = 'gdb',
           miDebuggerPath = cuda_gdb_path,
           setupCommands = cuda_setup_base,
         },
@@ -339,11 +377,47 @@ return {
       dap.configurations.c = dap.configurations.cpp
 
       -- =====================================================================
-      -- CUDA-GDB GPU Inspection Commands (send MI -exec to active DAP session)
+      -- CUDA-GDB GPU Inspection Commands
       -- =====================================================================
-      local cuda_memcheck_on = false
+      local function show_cuda_float(title, text)
+        local lines = vim.split(text or '', '\n')
+        while #lines > 0 and lines[#lines] == '' do
+          table.remove(lines)
+        end
+        if #lines == 0 then
+          lines = { '(no output)' }
+        end
 
-      local function cuda_gdb_exec(cmd)
+        local max_w = #title + 6
+        for _, l in ipairs(lines) do
+          max_w = math.max(max_w, #l)
+        end
+        local width = math.min(math.max(max_w + 2, 48), math.floor(vim.o.columns * 0.88))
+        local height = math.min(#lines, math.floor(vim.o.lines * 0.6))
+
+        local buf = vim.api.nvim_create_buf(false, true)
+        vim.bo[buf].bufhidden = 'wipe'
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+        vim.bo[buf].modifiable = false
+
+        local win = vim.api.nvim_open_win(buf, true, {
+          relative = 'editor',
+          width = width,
+          height = height,
+          row = math.floor((vim.o.lines - height) / 2),
+          col = math.floor((vim.o.columns - width) / 2),
+          style = 'minimal',
+          border = 'rounded',
+          title = ' ' .. title .. ' ',
+          title_pos = 'center',
+        })
+        vim.wo[win].wrap = false
+        vim.wo[win].list = false
+        vim.keymap.set('n', 'q', '<cmd>close<cr>', { buffer = buf, silent = true })
+        vim.keymap.set('n', '<Esc>', '<cmd>close<cr>', { buffer = buf, silent = true })
+      end
+
+      local function cuda_gdb_exec(cmd, popup_title)
         local session = dap.session()
         if not session then
           vim.notify('No active DAP session. Start a cuda-gdb session (<F5>) first.', vim.log.levels.WARN)
@@ -351,24 +425,44 @@ return {
         end
         local is_cppdbg = session.config and session.config.type == 'cppdbg'
         local expr = is_cppdbg and ('-exec ' .. cmd) or cmd
-        dap.repl.open()
-        dap.repl.execute(expr)
+
+        session:request('evaluate', {
+          expression = expr,
+          frameId = session.current_frame and session.current_frame.id or nil,
+          context = 'repl',
+        }, function(err, resp)
+          vim.schedule(function()
+            if err then
+              vim.notify('cuda-gdb: ' .. tostring(err.message or err), vim.log.levels.ERROR)
+              return
+            end
+            local result = (resp and resp.result) or ''
+            if result ~= '' then
+              dap.repl.append(result)
+            end
+            if popup_title then
+              show_cuda_float(popup_title, result)
+            elseif result ~= '' then
+              vim.notify(vim.trim(result), vim.log.levels.INFO)
+            end
+          end)
+        end)
       end
 
       vim.api.nvim_create_user_command('CudaKernels', function()
-        cuda_gdb_exec 'info cuda kernels'
+        cuda_gdb_exec('info cuda kernels', 'CUDA Kernels')
       end, { desc = 'cuda-gdb: list active GPU kernels' })
 
       vim.api.nvim_create_user_command('CudaThreads', function()
-        cuda_gdb_exec 'info cuda threads'
+        cuda_gdb_exec('info cuda threads', 'CUDA Threads')
       end, { desc = 'cuda-gdb: list active GPU threads' })
 
       vim.api.nvim_create_user_command('CudaWarps', function()
-        cuda_gdb_exec 'info cuda warps'
+        cuda_gdb_exec('info cuda warps', 'CUDA Warps')
       end, { desc = 'cuda-gdb: list active GPU warps' })
 
       vim.api.nvim_create_user_command('CudaLanes', function()
-        cuda_gdb_exec 'info cuda lanes'
+        cuda_gdb_exec('info cuda lanes', 'CUDA Lanes')
       end, { desc = 'cuda-gdb: list lanes in current warp' })
 
       vim.api.nvim_create_user_command('CudaFocus', function(opts)
@@ -381,21 +475,32 @@ return {
         end
       end, { nargs = '*', desc = 'cuda-gdb: switch active GPU block/thread focus' })
 
-      vim.api.nvim_create_user_command('CudaMemcheckToggle', function()
-        cuda_memcheck_on = not cuda_memcheck_on
-        local state = cuda_memcheck_on and 'on' or 'off'
-        cuda_gdb_exec('set cuda memcheck ' .. state)
-        vim.notify('cuda-gdb memcheck: ' .. state)
-      end, { desc = 'cuda-gdb: toggle built-in GPU memcheck' })
+      -- CUDA 12+ removed built-in cuda-gdb memcheck in favor of compute-sanitizer
+      vim.api.nvim_create_user_command('CudaMemcheckToggle', function(opts)
+        if vim.fn.executable 'compute-sanitizer' ~= 1 then
+          vim.notify('compute-sanitizer not found in PATH', vim.log.levels.ERROR)
+          return
+        end
+        local prog = opts.args ~= '' and opts.args or pick_program()
+        if not prog or prog == '' then
+          return
+        end
+        local cmd = 'compute-sanitizer --tool memcheck --show-backtrace=yes ' .. vim.fn.shellescape(prog)
+        vim.cmd('botright 16split | terminal ' .. cmd)
+      end, { nargs = '?', complete = 'file', desc = 'Run NVIDIA compute-sanitizer memcheck (replaces removed cuda-gdb memcheck)' })
 
       vim.api.nvim_create_user_command('CudaGdbExec', function(opts)
         if opts.args ~= '' then
-          cuda_gdb_exec(opts.args)
+          cuda_gdb_exec(opts.args, 'cuda-gdb: ' .. opts.args)
         end
       end, { nargs = '+', desc = 'cuda-gdb: run raw GDB/CUDA-GDB command in active session' })
 
       -- Interactive cuda-gdb split terminal for raw SASS / register / PTX debugging
       vim.api.nvim_create_user_command('CudaGdbTerminal', function(opts)
+        if vim.fn.executable 'cuda-gdb' ~= 1 then
+          vim.notify('cuda-gdb not found in PATH', vim.log.levels.ERROR)
+          return
+        end
         local prog = opts.args ~= '' and opts.args or pick_program()
         if not prog or prog == '' then
           return
