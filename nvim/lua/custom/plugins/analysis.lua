@@ -522,11 +522,293 @@ return {
       -- 6. PTX & SASS Disassembly Viewers (for Kernel Optimization)
       -- =====================================================================
       local ptx_loc_ns = vim.api.nvim_create_namespace 'cuda_ptx_loc'
-      local ptx_virt_ns = vim.api.nvim_create_namespace 'cuda_ptx_loc_virt'
       vim.api.nvim_set_hl(0, 'CudaPtxLocHighlight', { default = true, link = 'Visual' })
 
       local function normalize_path(p)
         return vim.fs.normalize(vim.fn.fnamemodify(p, ':p'))
+      end
+
+      local function get_source_lines_cached(cache, path)
+        if cache[path] ~= nil then
+          return cache[path]
+        end
+        for _, b in ipairs(vim.api.nvim_list_bufs()) do
+          if vim.api.nvim_buf_is_loaded(b) then
+            local name = vim.api.nvim_buf_get_name(b)
+            if name ~= '' and normalize_path(name) == path then
+              cache[path] = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+              return cache[path]
+            end
+          end
+        end
+        if vim.fn.filereadable(path) == 1 then
+          cache[path] = vim.fn.readfile(path)
+        else
+          cache[path] = false
+        end
+        return cache[path]
+      end
+
+      local function demangle_symbol(sym, cache)
+        if not sym or not sym:match '^_Z' then
+          return nil
+        end
+        if cache[sym] ~= nil then
+          return cache[sym] or nil
+        end
+        if vim.fn.executable 'c++filt' ~= 1 then
+          cache[sym] = false
+          return nil
+        end
+        local out = vim.fn.system { 'c++filt', sym }
+        local demangled = vim.trim(out or '')
+        if vim.v.shell_error == 0 and demangled ~= '' and demangled ~= sym then
+          cache[sym] = demangled
+          return demangled
+        end
+        cache[sym] = false
+        return nil
+      end
+
+      local function pad_right(str, width)
+        local pad = width - #str
+        if pad < 2 then
+          pad = 2
+        end
+        return str .. string.rep(' ', pad)
+      end
+
+      local function parse_ptx_instruction(trimmed)
+        if trimmed == '' or trimmed:match '^//' or trimmed:match '^%.' or trimmed:match '^[%$%.%w_]+:$' then
+          return nil, nil
+        end
+        -- Predicated instruction with operands: @%p1 bra $L__BB0_2;
+        local pred, op, rest = trimmed:match '^(@!?%%[%w_]+)%s+([%w_%.]+)%s+(.+)$'
+        if pred and op and rest then
+          return pred .. ' ' .. op, rest
+        end
+        -- Normal instruction with operands: mov.u32 %r3, %ctaid.x;
+        op, rest = trimmed:match '^([%w_%.]+)%s+(.+)$'
+        if op and rest then
+          return op, rest
+        end
+        return nil, nil
+      end
+
+      local function format_ptx_lines(raw_lines)
+        local file_table = {}
+        for _, line in ipairs(raw_lines) do
+          local fid, path = line:match '^%s*%.file%s+(%d+)%s+"([^"]+)"'
+          if fid and path then
+            file_table[tonumber(fid)] = normalize_path(path)
+          end
+        end
+
+        local source_cache = {}
+        local demangle_cache = {}
+        local out = {}
+        local indent = '    '
+
+        local function push_blank()
+          if #out > 0 and out[#out] ~= '' then
+            table.insert(out, '')
+          end
+        end
+
+        local i = 1
+        local n = #raw_lines
+        while i <= n do
+          local raw = raw_lines[i]
+          local trimmed = vim.trim(raw)
+
+          if trimmed == '' then
+            push_blank()
+            i = i + 1
+          elseif trimmed == '{' then
+            -- Scan ahead to matching '}' to align the entire kernel/function body consistently
+            local close_idx = i
+            local depth = 0
+            for j = i, n do
+              local t = vim.trim(raw_lines[j])
+              if t == '{' then
+                depth = depth + 1
+              elseif t == '}' then
+                depth = depth - 1
+                if depth == 0 then
+                  close_idx = j
+                  break
+                end
+              end
+            end
+
+            local max_op = 14
+            local max_dst = 0
+            for j = i + 1, close_idx - 1 do
+              local t = vim.trim(raw_lines[j])
+              local reg_decl = t:match '^(%.reg%s+.-)%s+%%[%w_<>]+;$'
+              if reg_decl then
+                local clean_reg = reg_decl:gsub('%s+', ' ')
+                max_op = math.max(max_op, #clean_reg)
+              else
+                local fid, lnum, col = t:match '^%.loc%s+(%d+)%s+(%d+)%s*(%d*)'
+                if fid and lnum then
+                  local loc_str = col ~= '' and string.format('.loc %s %s %s', fid, lnum, col)
+                    or string.format('.loc %s %s', fid, lnum)
+                  max_op = math.max(max_op, #loc_str)
+                else
+                  local op, rest = parse_ptx_instruction(t)
+                  if op and rest then
+                    max_op = math.max(max_op, #op)
+                    local dst = rest:match '^(%%[%w_%.]+,)'
+                    if dst then
+                      max_dst = math.max(max_dst, #dst)
+                    end
+                  end
+                end
+              end
+            end
+
+            local op_col = math.min(max_op, 24) + 2
+            local dst_col = math.min(max_dst, 7)
+
+            table.insert(out, '{')
+            for j = i + 1, close_idx - 1 do
+              local t = vim.trim(raw_lines[j])
+              if t == '' then
+                local prev = out[#out] or ''
+                if not prev:match '^%s*%.loc%s' then
+                  push_blank()
+                end
+              elseif t:match '^[%$%.%w_]+:$' then
+                if #out > 0 and out[#out] ~= '' and out[#out] ~= '{' then
+                  table.insert(out, '')
+                end
+                table.insert(out, t)
+              else
+                local reg_decl, reg_name = t:match '^(%.reg%s+.-)%s+(%%[%w_<>]+;)$'
+                if reg_decl and reg_name then
+                  local clean_reg = reg_decl:gsub('%s+', ' ')
+                  table.insert(out, indent .. pad_right(clean_reg, op_col) .. reg_name)
+                else
+                  local fid, lnum, col, extra = t:match '^%.loc%s+(%d+)%s+(%d+)%s*(%d*)(.*)$'
+                  if fid and lnum then
+                    local prev = out[#out] or ''
+                    if prev ~= '' and prev ~= '{' and not prev:match '^[%$%.%w_]+:$' then
+                      table.insert(out, '')
+                    end
+                    local loc_str = col ~= '' and string.format('.loc %s %s %s', fid, lnum, col)
+                      or string.format('.loc %s %s', fid, lnum)
+                    local clean_extra = vim.trim(extra or '')
+                    if clean_extra ~= '' then
+                      loc_str = loc_str .. ' ' .. clean_extra
+                    end
+                    local resolved = file_table[tonumber(fid)]
+                    local comment = ''
+                    if resolved then
+                      local src_lines = get_source_lines_cached(source_cache, resolved)
+                      local src_text = src_lines and src_lines[tonumber(lnum)]
+                      if src_text then
+                        local src_trimmed = vim.trim(src_text)
+                        if src_trimmed ~= '' then
+                          comment = string.format('// %s:%s  %s', vim.fn.fnamemodify(resolved, ':t'), lnum, src_trimmed)
+                        end
+                      end
+                    end
+                    if comment ~= '' then
+                      table.insert(out, indent .. pad_right(loc_str, op_col) .. comment)
+                    else
+                      table.insert(out, indent .. loc_str)
+                    end
+                  else
+                    local op, rest = parse_ptx_instruction(t)
+                    if op and rest then
+                      local clean_rest = rest:gsub('%s+', ' ')
+                      if dst_col > 0 then
+                        local dst, tail = clean_rest:match '^(%%[%w_%.]+,)%s+(.+)$'
+                        if dst and tail then
+                          local dst_pad = math.max(1, dst_col - #dst + 1)
+                          clean_rest = dst .. string.rep(' ', dst_pad) .. tail
+                        end
+                      end
+                      table.insert(out, indent .. pad_right(op, op_col) .. clean_rest)
+                    else
+                      table.insert(out, indent .. t:gsub('\t+', '    '))
+                    end
+                  end
+                end
+              end
+            end
+
+            if close_idx > i then
+              -- Trim trailing blank line right before '}'
+              if #out > 0 and out[#out] == '' then
+                table.remove(out)
+              end
+              table.insert(out, '}')
+            end
+            i = close_idx + 1
+          else
+            -- Check for kernel/function signature and demangle C++ symbol as a header comment
+            local entry_sym = trimmed:match '^%.visible%s+%.entry%s+([%w_]+)%s*%('
+              or trimmed:match '^%.entry%s+([%w_]+)%s*%('
+              or trimmed:match '^%.visible%s+%.func%s+.-([%w_]+)%s*%('
+              or trimmed:match '^%.func%s+.-([%w_]+)%s*%('
+            if entry_sym then
+              local demangled = demangle_symbol(entry_sym, demangle_cache)
+              if demangled then
+                table.insert(out, '// ' .. demangled)
+              end
+              table.insert(out, (trimmed:gsub('%s+', ' ')))
+              i = i + 1
+            elseif trimmed:match '^%.param%s+' then
+              -- Align contiguous .param lines in the entry signature
+              local params = {}
+              local max_ptype = 0
+              local j = i
+              while j <= n do
+                local pt = vim.trim(raw_lines[j])
+                local ptype, pname = pt:match '^(%.param%s+.-)%s+([%w_]+,?)$'
+                if ptype and pname then
+                  local clean_pt = ptype:gsub('%s+', ' ')
+                  max_ptype = math.max(max_ptype, #clean_pt)
+                  table.insert(params, { ptype = clean_pt, pname = pname })
+                  j = j + 1
+                else
+                  break
+                end
+              end
+              if #params > 0 then
+                for _, p in ipairs(params) do
+                  table.insert(out, indent .. pad_right(p.ptype, max_ptype + 2) .. p.pname)
+                end
+                i = j
+              else
+                table.insert(out, indent .. trimmed:gsub('%s+', ' '))
+                i = i + 1
+              end
+            elseif trimmed:match '^%.file%s+' then
+              local fid, rest = trimmed:match '^%.file%s+(%d+)%s+(.+)$'
+              if fid and rest then
+                table.insert(out, string.format('%s.file %-3s %s', indent, fid, rest))
+              else
+                table.insert(out, indent .. trimmed:gsub('%s+', ' '))
+              end
+              i = i + 1
+            elseif trimmed:match '^//%s*%.globl%s+' then
+              local sym = trimmed:match '^//%s*%.globl%s+([%w_]+)'
+              table.insert(out, '// .globl ' .. (sym or ''))
+              i = i + 1
+            else
+              table.insert(out, (raw:gsub('\t', '    '):gsub('%s+$', '')))
+              i = i + 1
+            end
+          end
+        end
+
+        while #out > 0 and out[#out] == '' do
+          table.remove(out)
+        end
+        return out
       end
 
       local function parse_ptx_loc(lines)
@@ -595,52 +877,16 @@ return {
         return file_table, ptx_to_src, src_to_ptx, loc_directives
       end
 
-      local function get_source_lines_cached(cache, path)
-        if cache[path] ~= nil then
-          return cache[path]
-        end
-        for _, b in ipairs(vim.api.nvim_list_bufs()) do
-          if vim.api.nvim_buf_is_loaded(b) then
-            local name = vim.api.nvim_buf_get_name(b)
-            if name ~= '' and normalize_path(name) == path then
-              cache[path] = vim.api.nvim_buf_get_lines(b, 0, -1, false)
-              return cache[path]
-            end
-          end
-        end
-        if vim.fn.filereadable(path) == 1 then
-          cache[path] = vim.fn.readfile(path)
-        else
-          cache[path] = false
-        end
-        return cache[path]
-      end
-
       local function attach_ptx_loc(ptx_buf, ptx_win, src_win, lines)
         if vim.api.nvim_win_is_valid(ptx_win) then
           vim.wo[ptx_win].list = false
+          vim.wo[ptx_win].wrap = true
+          vim.wo[ptx_win].breakindent = true
         end
 
         vim.api.nvim_buf_clear_namespace(ptx_buf, ptx_loc_ns, 0, -1)
-        vim.api.nvim_buf_clear_namespace(ptx_buf, ptx_virt_ns, 0, -1)
 
-        local _, ptx_to_src, src_to_ptx, loc_directives = parse_ptx_loc(lines)
-        local source_cache = {}
-
-        -- Show inline source line virtual text next to each .loc directive
-        for _, entry in ipairs(loc_directives) do
-          local src_lines = get_source_lines_cached(source_cache, entry.loc.file)
-          if src_lines and src_lines[entry.loc.line] then
-            local trimmed = vim.trim(src_lines[entry.loc.line])
-            if trimmed ~= '' then
-              local label = string.format('  // %s:%d  %s', vim.fn.fnamemodify(entry.loc.file, ':t'), entry.loc.line, trimmed)
-              pcall(vim.api.nvim_buf_set_extmark, ptx_buf, ptx_virt_ns, entry.ptx_lnum - 1, 0, {
-                virt_text = { { label, 'Comment' } },
-                virt_text_pos = 'eol',
-              })
-            end
-          end
-        end
+        local _, ptx_to_src, src_to_ptx = parse_ptx_loc(lines)
 
         local function clear_highlights()
           for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -835,7 +1081,7 @@ return {
               open_scratch('PTX Compile Error', err, 'text')
               return
             end
-            local lines = vim.fn.readfile(tmp_ptx)
+            local lines = format_ptx_lines(vim.fn.readfile(tmp_ptx))
             local ptx_buf, ptx_win = open_scratch('PTX (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
             attach_ptx_loc(ptx_buf, ptx_win, src_win, lines)
           end)

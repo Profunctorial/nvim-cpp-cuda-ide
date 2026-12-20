@@ -94,6 +94,65 @@ return {
     },
     config = function()
       -- Configure diagnostic presentation (Neovim 0.11 native)
+      local function wrap_diagnostic_text(str, max_width)
+        local out = {}
+        for para in (str .. '\n'):gmatch '([^\n]*)\n' do
+          local line = ''
+          for word in para:gmatch '%S+' do
+            if #word > max_width then
+              if line ~= '' then
+                table.insert(out, line)
+                line = ''
+              end
+              for i = 1, #word, max_width do
+                table.insert(out, word:sub(i, i + max_width - 1))
+              end
+            elseif line == '' then
+              line = word
+            elseif #line + 1 + #word <= max_width then
+              line = line .. ' ' .. word
+            else
+              table.insert(out, line)
+              line = word
+            end
+          end
+          if line ~= '' then
+            table.insert(out, line)
+          end
+        end
+        return table.concat(out, '\n')
+      end
+
+      local function diagnostic_wrap_width(d)
+        local min_avail = nil
+        for _, win in ipairs(vim.api.nvim_list_wins()) do
+          if vim.api.nvim_win_get_buf(win) == d.bufnr then
+            local info = vim.fn.getwininfo(win)[1]
+            local textoff = info and info.textoff or 6
+            local avail = vim.api.nvim_win_get_width(win) - textoff - (d.col or 0) - 8
+            if not min_avail or avail < min_avail then
+              min_avail = avail
+            end
+          end
+        end
+        return math.max(20, min_avail or 72)
+      end
+
+      local virtual_lines_cfg = {
+        format = function(diagnostic)
+          local msg = diagnostic.source and (diagnostic.source .. ': ' .. diagnostic.message) or diagnostic.message
+          return wrap_diagnostic_text(msg, diagnostic_wrap_width(diagnostic))
+        end,
+      }
+
+      local virtual_text_cfg = {
+        source = 'if_many',
+        spacing = 2,
+        format = function(diagnostic)
+          return diagnostic.message
+        end,
+      }
+
       vim.diagnostic.config {
         severity_sort = true,
         float = { border = 'rounded', source = 'if_many' },
@@ -106,14 +165,40 @@ return {
             [vim.diagnostic.severity.HINT] = '󰌶 ',
           },
         } or {},
-        virtual_text = {
-          source = 'if_many',
-          spacing = 2,
-          format = function(diagnostic)
-            return diagnostic.message
-          end,
-        },
+        virtual_text = false,
+        virtual_lines = virtual_lines_cfg,
       }
+
+      -- Re-wrap diagnostic virtual lines when splits open, close, or resize
+      vim.api.nvim_create_autocmd('WinResized', {
+        group = vim.api.nvim_create_augroup('diagnostic-virtual-lines-rewrap', { clear = true }),
+        callback = function()
+          if not vim.diagnostic.config().virtual_lines then
+            return
+          end
+          local seen = {}
+          for _, win in ipairs(vim.api.nvim_list_wins()) do
+            local buf = vim.api.nvim_win_get_buf(win)
+            if not seen[buf] and vim.api.nvim_buf_is_valid(buf) then
+              seen[buf] = true
+              if #vim.diagnostic.get(buf) > 0 then
+                vim.diagnostic.show(nil, buf)
+              end
+            end
+          end
+        end,
+      })
+
+      vim.keymap.set('n', '<leader>td', function()
+        local using_lines = vim.diagnostic.config().virtual_lines ~= false
+        if using_lines then
+          vim.diagnostic.config { virtual_lines = false, virtual_text = virtual_text_cfg }
+          vim.notify 'Diagnostics: compact virtual_text'
+        else
+          vim.diagnostic.config { virtual_lines = virtual_lines_cfg, virtual_text = false }
+          vim.notify 'Diagnostics: wrapped virtual_lines'
+        end
+      end, { desc = '[T]oggle [D]iagnostic virtual lines' })
 
       -- Keymaps attached whenever an LSP connects to a buffer
       vim.api.nvim_create_autocmd('LspAttach', {
