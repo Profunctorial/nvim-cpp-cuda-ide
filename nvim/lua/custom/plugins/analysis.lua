@@ -294,6 +294,9 @@ return {
             vim.bo[b].modifiable = true
             vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
             vim.bo[b].modifiable = false
+            vim.wo[win].list = false
+            vim.wo[win].wrap = true
+            vim.wo[win].breakindent = true
             return b, win
           end
         end
@@ -310,6 +313,9 @@ return {
           vim.bo[buf].filetype = ft
         end
         vim.bo[buf].modifiable = false
+        vim.wo[win].list = false
+        vim.wo[win].wrap = true
+        vim.wo[win].breakindent = true
         vim.keymap.set('n', 'q', '<cmd>close<cr>', { buffer = buf, silent = true, desc = 'Close scratch window' })
         return buf, win
       end
@@ -334,6 +340,7 @@ return {
               return item.valid == 1
             end, qf)
             if #valid > 0 then
+              vim.fn.setqflist({}, 'r', { title = title, items = valid })
               vim.cmd 'Trouble qflist open'
               vim.notify(string.format('%s: %d finding(s)', title, #valid), vim.log.levels.WARN)
             elseif res.code == 0 then
@@ -389,15 +396,38 @@ return {
       end, { desc = 'Run standalone clang-tidy on current file' })
 
       -- =====================================================================
-      -- 2. Project-wide cppcheck
+      -- 2. Project-wide cppcheck (explicitly includes .cu CUDA files too)
       -- =====================================================================
+      local function collect_project_sources(root)
+        local sources = {}
+        local skip_dirs = { build = true, ['.cache'] = true, ['.git'] = true, third_party = true, extern = true, external = true }
+        local function walk(dir)
+          for name, typ in vim.fs.dir(dir) do
+            local full = dir .. '/' .. name
+            if typ == 'directory' then
+              if not skip_dirs[name] then
+                walk(full)
+              end
+            elseif typ == 'file' then
+              if name:match '%.cpp$' or name:match '%.cc$' or name:match '%.cxx$' or name:match '%.c$' or name:match '%.cu$' then
+                table.insert(sources, full)
+              end
+            end
+          end
+        end
+        walk(root)
+        table.sort(sources)
+        return sources
+      end
+
       vim.api.nvim_create_user_command('CppcheckProject', function()
         local file = vim.fn.expand '%:p'
         local flags = get_project_flags(file)
         local root = flags.cdb_path and vim.fs.dirname(flags.cdb_path) or vim.fn.getcwd()
+        local sources = collect_project_sources(root)
         local cmd = {
           'cppcheck',
-          '--enable=warning,style,performance,portability,information',
+          '--enable=warning,style,performance,portability',
           '--inconclusive',
           '--language=c++',
           '--std=c++20',
@@ -406,6 +436,8 @@ return {
           '--suppress=unmatchedSuppression',
           '--suppress=syntaxError',
           '--suppress=shiftTooManyBits',
+          '--suppress=checkersReport',
+          '--suppress=normalCheckLevelMaxBranches',
           '--template={file}:{line}:{column}: {severity}: [{id}] {message}',
         }
         for _, inc in ipairs(flags.includes) do
@@ -416,8 +448,11 @@ return {
         for _, def in ipairs(flags.defines) do
           table.insert(cmd, def)
         end
-        -- Exclude build/ and .cache/ directories
-        vim.list_extend(cmd, { '-i', root .. '/build', '-i', root .. '/.cache', root })
+        if #sources > 0 then
+          vim.list_extend(cmd, sources)
+        else
+          vim.list_extend(cmd, { '-i', root .. '/build', '-i', root .. '/.cache', root })
+        end
         run_to_quickfix('cppcheck', cmd, '%f:%l:%c: %t%*[^:]: %m')
       end, { desc = 'Run project-wide cppcheck static analysis' })
 
@@ -433,6 +468,8 @@ return {
         local cmd = {
           'clang++',
           '--analyze',
+          '-fno-color-diagnostics',
+          '-fmessage-length=0',
           '-Xanalyzer', '-analyzer-output=text',
           '-Xanalyzer', '-analyzer-checker=core,cplusplus,deadcode,unix,security,optin.performance',
         }
@@ -459,6 +496,7 @@ return {
           vim.notify('include-what-you-use not found in PATH', vim.log.levels.ERROR)
           return
         end
+        local is_cuda = file:match '%.cuh?$' ~= nil
         local clang_args = build_clang_flags(file)
         local cmd = { iwyu_bin }
         vim.list_extend(cmd, clang_args)
@@ -466,7 +504,27 @@ return {
         vim.notify('Running Include-What-You-Use...', vim.log.levels.INFO)
         vim.system(cmd, { text = true }, function(res)
           vim.schedule(function()
-            local lines = vim.split((res.stdout or '') .. '\n' .. (res.stderr or ''), '\n')
+            local raw = vim.split((res.stdout or '') .. '\n' .. (res.stderr or ''), '\n')
+            local lines = {}
+            for _, l in ipairs(raw) do
+              local skip = is_cuda
+                and (
+                  l:match '^#include <__clang_cuda_'
+                  or l:match '^#include <crt/host_defines%.h>'
+                  or l:match '^#include <curand_mtgp32_kernel%.h>'
+                  or l:match '^warning: CUDA version .* is only partially supported'
+                )
+              if not skip then
+                table.insert(lines, l)
+              end
+            end
+            while #lines > 0 and lines[1] == '' do
+              table.remove(lines, 1)
+            end
+            if is_cuda then
+              table.insert(lines, 1, 'Note: Clang internal CUDA wrapper headers are filtered; prefer <cuda_runtime.h> for CUDA APIs.')
+              table.insert(lines, 2, '')
+            end
             open_scratch('IWYU: ' .. vim.fn.fnamemodify(file, ':t'), lines, 'text')
           end)
         end)
@@ -478,6 +536,27 @@ return {
         table.insert(cmd, flags.std or '-std=c++20')
         vim.list_extend(cmd, flags.includes)
         vim.list_extend(cmd, flags.defines)
+      end
+
+      local function demangle_symbol(sym, cache)
+        if not sym or not sym:match '^_Z' then
+          return nil
+        end
+        if cache[sym] ~= nil then
+          return cache[sym] or nil
+        end
+        if vim.fn.executable 'c++filt' ~= 1 then
+          cache[sym] = false
+          return nil
+        end
+        local out = vim.fn.system { 'c++filt', sym }
+        local demangled = vim.trim(out or '')
+        if vim.v.shell_error == 0 and demangled ~= '' and demangled ~= sym then
+          cache[sym] = demangled
+          return demangled
+        end
+        cache[sym] = false
+        return nil
       end
 
       -- =====================================================================
@@ -511,8 +590,22 @@ return {
               'Tip  : Watch for "lmem" / "spill stores" / "spill loads" and high register counts!',
               string.rep('-', 72),
             }
-            local body = vim.split((res.stderr or '') .. '\n' .. (res.stdout or ''), '\n', { trimempty = true })
-            vim.list_extend(header, body)
+            local demangle_cache = {}
+            local raw_body = vim.split((res.stderr or '') .. '\n' .. (res.stdout or ''), '\n', { trimempty = true })
+            for _, line in ipairs(raw_body) do
+              local sym = line:match "Compiling entry function '(_Z[%w_]+)'"
+                or line:match 'Function properties for (_Z[%w_]+)'
+              if sym then
+                local demangled = demangle_symbol(sym, demangle_cache)
+                if demangled then
+                  table.insert(header, (line:gsub(sym, demangled, 1)))
+                else
+                  table.insert(header, line)
+                end
+              else
+                table.insert(header, line)
+              end
+            end
             open_scratch('PTXAS Resources (' .. arch .. ')', header, 'text')
           end)
         end)
@@ -547,27 +640,6 @@ return {
           cache[path] = false
         end
         return cache[path]
-      end
-
-      local function demangle_symbol(sym, cache)
-        if not sym or not sym:match '^_Z' then
-          return nil
-        end
-        if cache[sym] ~= nil then
-          return cache[sym] or nil
-        end
-        if vim.fn.executable 'c++filt' ~= 1 then
-          cache[sym] = false
-          return nil
-        end
-        local out = vim.fn.system { 'c++filt', sym }
-        local demangled = vim.trim(out or '')
-        if vim.v.shell_error == 0 and demangled ~= '' and demangled ~= sym then
-          cache[sym] = demangled
-          return demangled
-        end
-        cache[sym] = false
-        return nil
       end
 
       local function pad_right(str, width)
@@ -877,7 +949,153 @@ return {
         return file_table, ptx_to_src, src_to_ptx, loc_directives
       end
 
-      local function attach_ptx_loc(ptx_buf, ptx_win, src_win, lines)
+      local function parse_sass_insn(trimmed)
+        local addr, rest = trimmed:match '^(/%*[%da-fA-F]+%*/)%s*(.+)$'
+        if not addr or not rest then
+          return nil
+        end
+        local dual = ''
+        local after_dual = rest:match '^{%s*(.+)$'
+        if after_dual then
+          dual = '{'
+          rest = after_dual
+        end
+        local pred = ''
+        local p, after_pred = rest:match '^(@!?P%d+)%s+(.+)$'
+        if p and after_pred then
+          pred = p
+          rest = after_pred
+        end
+        local op, operands = rest:match '^([%w_%.]+)%s+(.+)$'
+        if not op or operands == ';' or operands == '}' then
+          op = rest:gsub('%s+', ' ')
+          operands = ''
+        end
+        operands = operands:gsub('%s+}', ' }'):gsub('%s+;', ' ;')
+        return {
+          addr = addr,
+          dual = dual,
+          pred = pred,
+          op = op,
+          operands = operands,
+        }
+      end
+
+      local function format_sass_lines(raw_lines)
+        local source_cache = {}
+        local demangle_cache = {}
+        local indent = '    '
+
+        local max_op = 12
+        for _, line in ipairs(raw_lines) do
+          local insn = parse_sass_insn(vim.trim(line))
+          if insn and insn.operands ~= '' then
+            max_op = math.max(max_op, #insn.op)
+          end
+        end
+        local op_col = math.min(max_op, 18) + 2
+
+        local out = {}
+        local function push_blank()
+          if #out > 0 and out[#out] ~= '' then
+            table.insert(out, '')
+          end
+        end
+
+        for _, raw in ipairs(raw_lines) do
+          local t = vim.trim(raw)
+          if t == '' then
+            push_blank()
+          else
+            local src_file, src_lnum = t:match '^//##%s*File%s+"([^"]+)",%s*line%s+(%d+)'
+            if src_file and src_lnum then
+              local prev = out[#out] or ''
+              if prev ~= '' and not prev:match ':$' then
+                table.insert(out, '')
+              end
+              local resolved = normalize_path(src_file)
+              local src_lines = get_source_lines_cached(source_cache, resolved)
+              local src_text = src_lines and src_lines[tonumber(src_lnum)]
+              local suffix = ''
+              if src_text then
+                local st = vim.trim(src_text)
+                if st ~= '' then
+                  suffix = '  |  ' .. st
+                end
+              end
+              table.insert(out, indent .. string.format('//## File "%s", line %s%s', src_file, src_lnum, suffix))
+            else
+              local insn = parse_sass_insn(t)
+              if insn then
+                local prefix = ''
+                if insn.dual ~= '' and insn.pred ~= '' then
+                  prefix = insn.dual .. ' ' .. insn.pred
+                elseif insn.dual ~= '' then
+                  prefix = insn.dual
+                elseif insn.pred ~= '' then
+                  prefix = insn.pred
+                end
+                local prefix_col = string.format('%-6s', prefix)
+                if insn.operands ~= '' then
+                  table.insert(out, indent .. insn.addr .. '  ' .. prefix_col .. pad_right(insn.op, op_col) .. insn.operands)
+                else
+                  table.insert(out, indent .. insn.addr .. '  ' .. prefix_col .. insn.op)
+                end
+              else
+                local label_sym = t:match '^(_Z[%w_]+):$'
+                if label_sym then
+                  local demangled = demangle_symbol(label_sym, demangle_cache)
+                  if demangled then
+                    push_blank()
+                    table.insert(out, '// ' .. demangled)
+                  end
+                  table.insert(out, t)
+                else
+                  table.insert(out, (raw:gsub('\t', '    '):gsub('%s+$', '')))
+                end
+              end
+            end
+          end
+        end
+
+        while #out > 0 and out[#out] == '' do
+          table.remove(out)
+        end
+        return out
+      end
+
+      local function parse_sass_loc(lines)
+        local sass_to_src = {}
+        local src_to_sass = {}
+        local current_loc = nil
+
+        local function record_src_line(loc, lnum)
+          src_to_sass[loc.file] = src_to_sass[loc.file] or {}
+          src_to_sass[loc.file][loc.line] = src_to_sass[loc.file][loc.line] or {}
+          table.insert(src_to_sass[loc.file][loc.line], lnum)
+        end
+
+        for i, line in ipairs(lines) do
+          local src_file, src_lnum = line:match '^%s*//##%s*File%s+"([^"]+)",%s*line%s+(%d+)'
+          if src_file and src_lnum then
+            current_loc = {
+              file = normalize_path(src_file),
+              line = tonumber(src_lnum),
+              col = 0,
+            }
+            sass_to_src[i] = current_loc
+          elseif line:match '^%s*%.section%s' or line:match '^//%-%-%-%-%-' then
+            current_loc = nil
+          elseif current_loc and line:match '^%s*/%*[%da-fA-F]+%*/' then
+            sass_to_src[i] = current_loc
+            record_src_line(current_loc, i)
+          end
+        end
+
+        return nil, sass_to_src, src_to_sass
+      end
+
+      local function attach_disasm_loc(ptx_buf, ptx_win, src_win, lines, parser)
         if vim.api.nvim_win_is_valid(ptx_win) then
           vim.wo[ptx_win].list = false
           vim.wo[ptx_win].wrap = true
@@ -886,7 +1104,7 @@ return {
 
         vim.api.nvim_buf_clear_namespace(ptx_buf, ptx_loc_ns, 0, -1)
 
-        local _, ptx_to_src, src_to_ptx = parse_ptx_loc(lines)
+        local _, ptx_to_src, src_to_ptx = (parser or parse_ptx_loc)(lines)
 
         local function clear_highlights()
           for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -1083,7 +1301,7 @@ return {
             end
             local lines = format_ptx_lines(vim.fn.readfile(tmp_ptx))
             local ptx_buf, ptx_win = open_scratch('PTX (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
-            attach_ptx_loc(ptx_buf, ptx_win, src_win, lines)
+            attach_disasm_loc(ptx_buf, ptx_win, src_win, lines, parse_ptx_loc)
           end)
         end)
       end, { nargs = '?', desc = 'Compile current .cu to PTX and inspect in split' })
@@ -1094,6 +1312,7 @@ return {
           vim.notify('Open a .cu file to compile and inspect SASS', vim.log.levels.WARN)
           return
         end
+        local src_win = vim.api.nvim_get_current_win()
         local arch = (opts.args ~= '' and opts.args) or get_cuda_arch()
         local tmp_cubin = '/tmp/nvim_kernel.cubin'
         local cmd = { 'nvcc', '-arch=' .. arch, '-O3', '-lineinfo', '-cubin' }
@@ -1111,11 +1330,10 @@ return {
           end
           vim.system({ 'nvdisasm', '--print-line-info-inline', '--print-code', tmp_cubin }, { text = true }, function(dump)
             vim.schedule(function()
-              local lines = vim.split((dump.stdout or '') .. '\n' .. (dump.stderr or ''), '\n')
-              local _, sass_win = open_scratch('SASS (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
-              if sass_win and vim.api.nvim_win_is_valid(sass_win) then
-                vim.wo[sass_win].list = false
-              end
+              local raw_lines = vim.split((dump.stdout or '') .. '\n' .. (dump.stderr or ''), '\n')
+              local lines = format_sass_lines(raw_lines)
+              local sass_buf, sass_win = open_scratch('SASS (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
+              attach_disasm_loc(sass_buf, sass_win, src_win, lines, parse_sass_loc)
             end)
           end)
         end)
@@ -1126,39 +1344,93 @@ return {
       -- =====================================================================
       local last_sanitizer_bin = nil
 
-      local function run_compute_sanitizer(tool)
-        local default_bin = last_sanitizer_bin or (vim.fn.getcwd() .. '/')
-        local bin = vim.fn.input('Binary for compute-sanitizer (' .. tool .. '): ', default_bin, 'file')
-        if not bin or bin == '' then
+      local function find_default_binary()
+        local cwd = vim.fn.getcwd()
+        local dirs = {
+          cwd .. '/build/debug',
+          cwd .. '/build/relwithdebinfo',
+          cwd .. '/build/release',
+          cwd .. '/build/asan',
+          cwd .. '/build',
+        }
+        local best_path, best_mtime = nil, -1
+        for _, dir in ipairs(dirs) do
+          if vim.fn.isdirectory(dir) == 1 then
+            for name, typ in vim.fs.dir(dir) do
+              if typ == 'file' and not name:match '%.[oa]$' and not name:match '%.so' and not name:match '%.txt$' and not name:match '%.json$' and not name:match '%.ninja$' and not name:match '^%.' then
+                local full = dir .. '/' .. name
+                local st = vim.uv.fs_stat(full)
+                if st and bit.band(st.mode, 73) ~= 0 then -- executable bit set (0111)
+                  local mtime = st.mtime and st.mtime.sec or 0
+                  if mtime > best_mtime then
+                    best_mtime = mtime
+                    best_path = full
+                  end
+                end
+              end
+            end
+          end
+        end
+        return best_path or (cwd .. '/')
+      end
+
+      local function run_compute_sanitizer(tool, explicit_bin, explicit_args)
+        if vim.fn.executable 'compute-sanitizer' ~= 1 then
+          vim.notify('compute-sanitizer not found in PATH', vim.log.levels.ERROR)
           return
         end
+        local bin = explicit_bin
+        local args = explicit_args or ''
+        if not bin or bin == '' then
+          local default_bin = last_sanitizer_bin or find_default_binary()
+          bin = vim.fn.input('Binary for compute-sanitizer (' .. tool .. '): ', default_bin, 'file')
+          if not bin or bin == '' then
+            return
+          end
+          args = vim.fn.input('Binary arguments (optional): ') or ''
+        end
         last_sanitizer_bin = bin
-        local args = vim.fn.input('Binary arguments (optional): ')
         local cmd = string.format(
           'compute-sanitizer --tool %s --show-backtrace=yes %s %s',
           tool,
           vim.fn.shellescape(bin),
-          args or ''
+          args
         )
         vim.cmd('botright 16split | terminal ' .. cmd)
       end
 
       vim.api.nvim_create_user_command('CudaSanitizer', function(opts)
-        local tool = (opts.args ~= '' and opts.args) or 'memcheck'
-        run_compute_sanitizer(tool)
+        local fargs = opts.fargs or {}
+        local tool = fargs[1] or 'memcheck'
+        local bin = fargs[2]
+        local extra_args = #fargs > 2 and table.concat(vim.list_slice(fargs, 3), ' ') or ''
+        run_compute_sanitizer(tool, bin, extra_args)
       end, {
-        nargs = '?',
-        complete = function()
-          return { 'memcheck', 'racecheck', 'initcheck', 'synccheck' }
+        nargs = '*',
+        complete = function(arg_lead, cmdline)
+          local parts = vim.split(cmdline, '%s+', { trimempty = true })
+          if #parts <= 2 then
+            return vim.tbl_filter(function(t)
+              return vim.startswith(t, arg_lead)
+            end, { 'memcheck', 'racecheck', 'initcheck', 'synccheck' })
+          end
+          return vim.fn.getcompletion(arg_lead, 'file')
         end,
-        desc = 'Run NVIDIA compute-sanitizer (memcheck|racecheck|initcheck|synccheck)',
+        desc = 'Run NVIDIA compute-sanitizer (memcheck|racecheck|initcheck|synccheck [bin] [args...])',
       })
 
       -- =====================================================================
       -- 8. Bear compile_commands.json Generator (for Make / custom builds)
       -- =====================================================================
       vim.api.nvim_create_user_command('BearGenerate', function(opts)
-        local build_cmd = opts.args ~= '' and opts.args or vim.fn.input('Build command for bear (e.g. make -B -j): ', 'make -B -j')
+        if vim.fn.executable 'bear' ~= 1 then
+          vim.notify('bear not found in PATH', vim.log.levels.ERROR)
+          return
+        end
+        local default_cmd = (vim.fn.filereadable 'Makefile' == 1 or vim.fn.filereadable 'makefile' == 1)
+            and 'make -B -j'
+          or 'cmake --build build -j'
+        local build_cmd = opts.args ~= '' and opts.args or vim.fn.input('Build command for bear: ', default_cmd)
         if build_cmd == '' then
           return
         end
