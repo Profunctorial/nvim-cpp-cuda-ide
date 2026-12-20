@@ -294,11 +294,12 @@ return {
             vim.bo[b].modifiable = true
             vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
             vim.bo[b].modifiable = false
-            return
+            return b, win
           end
         end
         vim.cmd 'vnew'
         local buf = vim.api.nvim_get_current_buf()
+        local win = vim.api.nvim_get_current_win()
         vim.bo[buf].buftype = 'nofile'
         vim.bo[buf].bufhidden = 'wipe'
         vim.bo[buf].swapfile = false
@@ -310,6 +311,7 @@ return {
         end
         vim.bo[buf].modifiable = false
         vim.keymap.set('n', 'q', '<cmd>close<cr>', { buffer = buf, silent = true, desc = 'Close scratch window' })
+        return buf, win
       end
 
       local function run_to_quickfix(title, cmd, efm)
@@ -519,12 +521,306 @@ return {
       -- =====================================================================
       -- 6. PTX & SASS Disassembly Viewers (for Kernel Optimization)
       -- =====================================================================
+      local ptx_loc_ns = vim.api.nvim_create_namespace 'cuda_ptx_loc'
+      local ptx_virt_ns = vim.api.nvim_create_namespace 'cuda_ptx_loc_virt'
+      vim.api.nvim_set_hl(0, 'CudaPtxLocHighlight', { default = true, link = 'Visual' })
+
+      local function normalize_path(p)
+        return vim.fs.normalize(vim.fn.fnamemodify(p, ':p'))
+      end
+
+      local function parse_ptx_loc(lines)
+        local file_table = {}
+        for _, line in ipairs(lines) do
+          local fid, path = line:match '^%s*%.file%s+(%d+)%s+"([^"]+)"'
+          if fid and path then
+            file_table[tonumber(fid)] = normalize_path(path)
+          end
+        end
+
+        local ptx_to_src = {}
+        local src_to_ptx = {}
+        local loc_directives = {}
+        local current_loc = nil
+        local current_block_has_insn = false
+        local current_loc_lnum = nil
+
+        local function record_src_line(loc, lnum)
+          src_to_ptx[loc.file] = src_to_ptx[loc.file] or {}
+          src_to_ptx[loc.file][loc.line] = src_to_ptx[loc.file][loc.line] or {}
+          table.insert(src_to_ptx[loc.file][loc.line], lnum)
+        end
+
+        local function finalize_block()
+          if current_loc and not current_block_has_insn and current_loc_lnum then
+            record_src_line(current_loc, current_loc_lnum)
+          end
+        end
+
+        for i, line in ipairs(lines) do
+          local fid, lnum, col = line:match '^%s*%.loc%s+(%d+)%s+(%d+)%s*(%d*)'
+          if fid and lnum then
+            finalize_block()
+            local resolved = file_table[tonumber(fid)]
+            if resolved then
+              current_loc = {
+                file = resolved,
+                line = tonumber(lnum),
+                col = tonumber(col) or 0,
+              }
+              current_block_has_insn = false
+              current_loc_lnum = i
+              ptx_to_src[i] = current_loc
+              table.insert(loc_directives, { ptx_lnum = i, loc = current_loc })
+            else
+              current_loc = nil
+              current_loc_lnum = nil
+            end
+          elseif line:match '^%s*}' or line:match '^%s*%.file%s' or line:match '^%s*%.visible%s' or line:match '^%s*%.entry%s' or line:match '^%s*%.func%s' then
+            finalize_block()
+            current_loc = nil
+            current_loc_lnum = nil
+          elseif current_loc then
+            if line:match '%S' and not line:match '^%s*//' then
+              ptx_to_src[i] = current_loc
+              if not line:match '^%s*[%$%.%w_]+:%s*$' then
+                current_block_has_insn = true
+                record_src_line(current_loc, i)
+              end
+            end
+          end
+        end
+        finalize_block()
+
+        return file_table, ptx_to_src, src_to_ptx, loc_directives
+      end
+
+      local function get_source_lines_cached(cache, path)
+        if cache[path] ~= nil then
+          return cache[path]
+        end
+        for _, b in ipairs(vim.api.nvim_list_bufs()) do
+          if vim.api.nvim_buf_is_loaded(b) then
+            local name = vim.api.nvim_buf_get_name(b)
+            if name ~= '' and normalize_path(name) == path then
+              cache[path] = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+              return cache[path]
+            end
+          end
+        end
+        if vim.fn.filereadable(path) == 1 then
+          cache[path] = vim.fn.readfile(path)
+        else
+          cache[path] = false
+        end
+        return cache[path]
+      end
+
+      local function attach_ptx_loc(ptx_buf, ptx_win, src_win, lines)
+        if vim.api.nvim_win_is_valid(ptx_win) then
+          vim.wo[ptx_win].list = false
+        end
+
+        vim.api.nvim_buf_clear_namespace(ptx_buf, ptx_loc_ns, 0, -1)
+        vim.api.nvim_buf_clear_namespace(ptx_buf, ptx_virt_ns, 0, -1)
+
+        local _, ptx_to_src, src_to_ptx, loc_directives = parse_ptx_loc(lines)
+        local source_cache = {}
+
+        -- Show inline source line virtual text next to each .loc directive
+        for _, entry in ipairs(loc_directives) do
+          local src_lines = get_source_lines_cached(source_cache, entry.loc.file)
+          if src_lines and src_lines[entry.loc.line] then
+            local trimmed = vim.trim(src_lines[entry.loc.line])
+            if trimmed ~= '' then
+              local label = string.format('  // %s:%d  %s', vim.fn.fnamemodify(entry.loc.file, ':t'), entry.loc.line, trimmed)
+              pcall(vim.api.nvim_buf_set_extmark, ptx_buf, ptx_virt_ns, entry.ptx_lnum - 1, 0, {
+                virt_text = { { label, 'Comment' } },
+                virt_text_pos = 'eol',
+              })
+            end
+          end
+        end
+
+        local function clear_highlights()
+          for _, b in ipairs(vim.api.nvim_list_bufs()) do
+            if vim.api.nvim_buf_is_loaded(b) then
+              vim.api.nvim_buf_clear_namespace(b, ptx_loc_ns, 0, -1)
+            end
+          end
+        end
+
+        local function highlight_line(buf, lnum)
+          if not vim.api.nvim_buf_is_valid(buf) then
+            return
+          end
+          local line_count = vim.api.nvim_buf_line_count(buf)
+          if lnum < 1 or lnum > line_count then
+            return
+          end
+          pcall(vim.api.nvim_buf_set_extmark, buf, ptx_loc_ns, lnum - 1, 0, {
+            line_hl_group = 'CudaPtxLocHighlight',
+          })
+        end
+
+        local function find_buf_for_file(path)
+          for _, b in ipairs(vim.api.nvim_list_bufs()) do
+            if vim.api.nvim_buf_is_loaded(b) then
+              local name = vim.api.nvim_buf_get_name(b)
+              if name ~= '' and normalize_path(name) == path then
+                return b
+              end
+            end
+          end
+          return nil
+        end
+
+        local function find_loc_at_or_above(lnum)
+          for i = lnum, 1, -1 do
+            if ptx_to_src[i] then
+              return ptx_to_src[i]
+            end
+            local text = lines[i] or ''
+            if text:match '^%s*}' or text:match '^%s*%.entry%s' or text:match '^%s*%.func%s' then
+              break
+            end
+          end
+          return nil
+        end
+
+        local function sync_from_ptx()
+          clear_highlights()
+          if not vim.api.nvim_buf_is_valid(ptx_buf) then
+            return
+          end
+          local cur_lnum = vim.api.nvim_win_get_cursor(0)[1]
+          local loc = ptx_to_src[cur_lnum]
+          if not loc then
+            return
+          end
+          local target_buf = find_buf_for_file(loc.file)
+          if target_buf then
+            highlight_line(target_buf, loc.line)
+          end
+          local sibling_lines = src_to_ptx[loc.file] and src_to_ptx[loc.file][loc.line]
+          if sibling_lines then
+            for _, ptx_lnum in ipairs(sibling_lines) do
+              highlight_line(ptx_buf, ptx_lnum)
+            end
+          end
+        end
+
+        local function sync_from_source(buf)
+          if not vim.api.nvim_buf_is_valid(ptx_buf) then
+            return
+          end
+          local name = vim.api.nvim_buf_get_name(buf)
+          if name == '' then
+            return
+          end
+          local path = normalize_path(name)
+          local file_map = src_to_ptx[path]
+          if not file_map then
+            return
+          end
+          clear_highlights()
+          local cur_lnum = vim.api.nvim_win_get_cursor(0)[1]
+          local ptx_lines = file_map[cur_lnum]
+          if not ptx_lines or #ptx_lines == 0 then
+            return
+          end
+          for _, ptx_lnum in ipairs(ptx_lines) do
+            highlight_line(ptx_buf, ptx_lnum)
+          end
+          -- Gently scroll the PTX window if the matching instruction is off-screen
+          for _, w in ipairs(vim.api.nvim_list_wins()) do
+            if vim.api.nvim_win_get_buf(w) == ptx_buf then
+              local top = vim.fn.line('w0', w)
+              local bot = vim.fn.line('w$', w)
+              if ptx_lines[1] < top or ptx_lines[1] > bot then
+                pcall(vim.api.nvim_win_set_cursor, w, { ptx_lines[1], 0 })
+              end
+              break
+            end
+          end
+        end
+
+        local function jump_to_source()
+          local cur_lnum = vim.api.nvim_win_get_cursor(0)[1]
+          local loc = find_loc_at_or_above(cur_lnum)
+          if not loc then
+            vim.notify('No .loc mapping for this PTX line', vim.log.levels.INFO)
+            return
+          end
+
+          -- Prefer a window already showing the target file, otherwise reuse the source window
+          local target_win = nil
+          for _, w in ipairs(vim.api.nvim_list_wins()) do
+            local b = vim.api.nvim_win_get_buf(w)
+            if b ~= ptx_buf then
+              local name = vim.api.nvim_buf_get_name(b)
+              if name ~= '' and normalize_path(name) == loc.file then
+                target_win = w
+                break
+              end
+            end
+          end
+          if not target_win and src_win and vim.api.nvim_win_is_valid(src_win) and vim.api.nvim_win_get_buf(src_win) ~= ptx_buf then
+            target_win = src_win
+          end
+          if target_win then
+            vim.api.nvim_set_current_win(target_win)
+          else
+            vim.cmd 'wincmd p'
+          end
+
+          local cur_name = vim.api.nvim_buf_get_name(0)
+          if cur_name == '' or normalize_path(cur_name) ~= loc.file then
+            vim.cmd('edit ' .. vim.fn.fnameescape(loc.file))
+          end
+          local line_count = vim.api.nvim_buf_line_count(0)
+          local target_line = math.min(math.max(1, loc.line), line_count)
+          local target_col = math.max(0, (loc.col or 1) - 1)
+          pcall(vim.api.nvim_win_set_cursor, 0, { target_line, target_col })
+          vim.cmd 'normal! zz'
+        end
+
+        vim.keymap.set('n', '<CR>', jump_to_source, { buffer = ptx_buf, silent = true, desc = 'Jump to CUDA source (.loc)' })
+        vim.keymap.set('n', 'gd', jump_to_source, { buffer = ptx_buf, silent = true, desc = 'Jump to CUDA source (.loc)' })
+
+        local group = vim.api.nvim_create_augroup('CudaPtxLocSync_' .. ptx_buf, { clear = true })
+        vim.api.nvim_create_autocmd({ 'CursorMoved', 'BufEnter' }, {
+          group = group,
+          buffer = ptx_buf,
+          callback = sync_from_ptx,
+        })
+        vim.api.nvim_create_autocmd({ 'CursorMoved', 'BufEnter' }, {
+          group = group,
+          callback = function(ev)
+            if ev.buf ~= ptx_buf then
+              sync_from_source(ev.buf)
+            end
+          end,
+        })
+        vim.api.nvim_create_autocmd('BufWipeout', {
+          group = group,
+          buffer = ptx_buf,
+          callback = function()
+            clear_highlights()
+            pcall(vim.api.nvim_del_augroup_by_id, group)
+          end,
+        })
+
+        sync_from_ptx()
+      end
+
       vim.api.nvim_create_user_command('CudaViewPtx', function(opts)
         local file = vim.fn.expand '%:p'
         if not file:match '%.cu$' then
           vim.notify('Open a .cu file to compile and inspect PTX', vim.log.levels.WARN)
           return
         end
+        local src_win = vim.api.nvim_get_current_win()
         local arch = (opts.args ~= '' and opts.args) or get_cuda_arch()
         local tmp_ptx = '/tmp/nvim_kernel.ptx'
         local cmd = { 'nvcc', '-arch=' .. arch, '-O3', '-lineinfo', '--ptx' }
@@ -540,7 +836,8 @@ return {
               return
             end
             local lines = vim.fn.readfile(tmp_ptx)
-            open_scratch('PTX (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
+            local ptx_buf, ptx_win = open_scratch('PTX (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
+            attach_ptx_loc(ptx_buf, ptx_win, src_win, lines)
           end)
         end)
       end, { nargs = '?', desc = 'Compile current .cu to PTX and inspect in split' })
@@ -569,7 +866,10 @@ return {
           vim.system({ 'nvdisasm', '--print-line-info-inline', '--print-code', tmp_cubin }, { text = true }, function(dump)
             vim.schedule(function()
               local lines = vim.split((dump.stdout or '') .. '\n' .. (dump.stderr or ''), '\n')
-              open_scratch('SASS (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
+              local _, sass_win = open_scratch('SASS (' .. arch .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
+              if sass_win and vim.api.nvim_win_is_valid(sass_win) then
+                vim.wo[sass_win].list = false
+              end
             end)
           end)
         end)
