@@ -28,6 +28,27 @@ return {
         },
       },
 
+      -- Persist breakpoints, conditional breakpoints & logpoints across Neovim restarts
+      {
+        'Weissle/persistent-breakpoints.nvim',
+        event = 'BufReadPost',
+        opts = {
+          load_breakpoints_event = { 'BufReadPost' },
+        },
+      },
+
+      -- Instruction-level disassembly & stepping view inside DAP / DAP-UI
+      {
+        'Jorenar/nvim-dap-disasm',
+        opts = {
+          dapui_register = true,
+          repl_commands = true,
+          sign = 'DapStopped',
+          ins_before_memref = 16,
+          ins_after_memref = 16,
+        },
+      },
+
       -- Mason integration for debug adapters
       'mason-org/mason.nvim',
       'jay-babu/mason-nvim-dap.nvim',
@@ -37,32 +58,43 @@ return {
       { '<F10>', function() require('dap').step_over() end, desc = 'Debug: Step Over' },
       { '<F11>', function() require('dap').step_into() end, desc = 'Debug: Step Into' },
       { '<F12>', function() require('dap').step_out() end, desc = 'Debug: Step Out' },
-      { '<F9>', function() require('dap').toggle_breakpoint() end, desc = 'Debug: Toggle Breakpoint' },
+      { '<F9>', function() require('persistent-breakpoints.api').toggle_breakpoint() end, desc = 'Debug: Toggle Breakpoint (Persistent)' },
       { '<leader>dc', function() require('dap').continue() end, desc = '[D]ebug: Start / [C]ontinue' },
       { '<leader>dn', function() require('dap').step_over() end, desc = '[D]ebug: Step Over ([N]ext)' },
       { '<leader>di', function() require('dap').step_into() end, desc = '[D]ebug: Step [I]nto' },
       { '<leader>do', function() require('dap').step_out() end, desc = '[D]ebug: Step [O]ut' },
-      { '<leader>db', function() require('dap').toggle_breakpoint() end, desc = '[D]ebug: Toggle [B]reakpoint' },
+      { '<leader>db', function() require('persistent-breakpoints.api').toggle_breakpoint() end, desc = '[D]ebug: Toggle [B]reakpoint (Persistent)' },
       {
         '<leader>dB',
         function()
           local cond = vim.fn.input 'Breakpoint condition (e.g. threadIdx.x == 0): '
           if cond ~= '' then
-            require('dap').set_breakpoint(cond)
+            require('persistent-breakpoints.api').set_conditional_breakpoint(cond)
           end
         end,
-        desc = '[D]ebug: Conditional [B]reakpoint',
+        desc = '[D]ebug: Conditional [B]reakpoint (Persistent)',
       },
       {
         '<leader>dl',
         function()
           local msg = vim.fn.input 'Log point message: '
           if msg ~= '' then
-            require('dap').set_breakpoint(nil, nil, msg)
+            require('persistent-breakpoints.api').set_log_point(msg)
           end
         end,
-        desc = '[D]ebug: Set [L]ogpoint',
+        desc = '[D]ebug: Set [L]ogpoint (Persistent)',
       },
+      {
+        '<leader>dC',
+        function()
+          require('persistent-breakpoints.api').clear_all_breakpoints()
+          vim.notify('Cleared all breakpoints', vim.log.levels.INFO)
+        end,
+        desc = '[D]ebug: [C]lear All Breakpoints',
+      },
+      { '<leader>dD', '<cmd>DapDisasm<cr>', desc = '[D]ebug: Toggle [D]isassembly View' },
+      { '<leader>dE', '<cmd>DapEnv<cr>', desc = '[D]ebug: Set/Toggle [E]nv Vars (CUDA_LAUNCH_BLOCKING)' },
+      { '<leader>dJ', '<cmd>DapLoadLaunchJson<cr>', desc = '[D]ebug: Load .vscode/launch.[J]son' },
       { '<leader>dr', function() require('dap').run_to_cursor() end, desc = '[D]ebug: [R]un to Cursor' },
       { '<leader>dR', function() require('dap').restart() end, desc = '[D]ebug: [R]estart' },
       { '<leader>dx', function() require('dap').terminate() end, desc = '[D]ebug: Terminate' },
@@ -304,6 +336,87 @@ return {
         return vim.split(last_args, '%s+', { trimempty = true })
       end
 
+      -- Configurable debug environment variables (e.g. CUDA_LAUNCH_BLOCKING=1, CUDA_VISIBLE_DEVICES=0)
+      local dap_env = {}
+
+      local function get_dap_env()
+        return vim.deepcopy(dap_env)
+      end
+
+      vim.api.nvim_create_user_command('DapCudaBlocking', function()
+        if dap_env.CUDA_LAUNCH_BLOCKING == '1' then
+          dap_env.CUDA_LAUNCH_BLOCKING = nil
+          vim.notify('DAP env: CUDA_LAUNCH_BLOCKING=OFF', vim.log.levels.INFO)
+        else
+          dap_env.CUDA_LAUNCH_BLOCKING = '1'
+          vim.notify('DAP env: CUDA_LAUNCH_BLOCKING=1 (synchronous kernel errors)', vim.log.levels.INFO)
+        end
+      end, { desc = 'Toggle CUDA_LAUNCH_BLOCKING=1 for DAP launch sessions' })
+
+      vim.api.nvim_create_user_command('DapEnv', function(opts)
+        local input = opts.args
+        if input == '' then
+          local current = {}
+          for k, v in pairs(dap_env) do
+            table.insert(current, k .. '=' .. v)
+          end
+          table.sort(current)
+          input = vim.fn.input(
+            'DAP env (KEY=VAL space-separated, or "clear"): ',
+            #current > 0 and table.concat(current, ' ') or 'CUDA_LAUNCH_BLOCKING=1'
+          )
+        end
+        if input == '' then
+          return
+        end
+        if vim.trim(input) == 'clear' then
+          dap_env = {}
+          vim.notify('Cleared all DAP environment overrides', vim.log.levels.INFO)
+          return
+        end
+        for token in input:gmatch '%S+' do
+          local k, v = token:match '^([%w_]+)=(.*)$'
+          if k then
+            if v == '' then
+              dap_env[k] = nil
+            else
+              dap_env[k] = v
+            end
+          end
+        end
+        local summary = {}
+        for k, v in pairs(dap_env) do
+          table.insert(summary, k .. '=' .. v)
+        end
+        table.sort(summary)
+        vim.notify('DAP env: ' .. (#summary > 0 and table.concat(summary, ' ') or '(empty)'), vim.log.levels.INFO)
+      end, { nargs = '*', desc = 'Set environment variables for DAP launch sessions (e.g. CUDA_LAUNCH_BLOCKING=1)' })
+
+      -- Configure modern nvim-dap native .vscode/launch.json type -> filetype mapping
+      -- (nvim-dap automatically discovers ./.vscode/launch.json on-demand without deprecated load_launchjs)
+      local vscode_dap = require 'dap.ext.vscode'
+      vscode_dap.type_to_filetypes = vim.tbl_extend('force', vscode_dap.type_to_filetypes or {}, {
+        cuda_gdb = { 'cuda', 'cpp', 'c' },
+        cppdbg = { 'cpp', 'c', 'cuda' },
+        codelldb = { 'cpp', 'c', 'cuda' },
+        lldb = { 'cpp', 'c', 'cuda' },
+        gdb = { 'cpp', 'c', 'cuda' },
+      })
+
+      vim.api.nvim_create_user_command('DapLoadLaunchJson', function()
+        local launch_path = vim.fn.getcwd() .. '/.vscode/launch.json'
+        if vim.fn.filereadable(launch_path) ~= 1 then
+          vim.notify('No .vscode/launch.json found in ' .. vim.fn.getcwd(), vim.log.levels.WARN)
+          return
+        end
+        local ok, cfgs = pcall(vscode_dap.getconfigs, launch_path)
+        if not ok then
+          vim.notify('Failed to parse .vscode/launch.json: ' .. tostring(cfgs), vim.log.levels.ERROR)
+          return
+        end
+        vim.notify(string.format('Detected %d config(s) in .vscode/launch.json (available via <F5>)', #(cfgs or {})), vim.log.levels.INFO)
+      end, { desc = 'Inspect / verify VS Code .vscode/launch.json configurations for nvim-dap' })
+
       local cuda_setup_base = {
         {
           text = 'set cuda api_failures stop',
@@ -327,6 +440,7 @@ return {
           request = 'launch',
           program = pick_program,
           args = pick_args,
+          env = get_dap_env,
           cwd = '${workspaceFolder}',
           stopAtEntry = false,
           miDebuggerPath = cuda_gdb_path,
@@ -338,6 +452,7 @@ return {
           request = 'launch',
           program = pick_program,
           args = pick_args,
+          env = get_dap_env,
           cwd = '${workspaceFolder}',
           stopAtEntry = false,
           breakOnKernelLaunch = true,
@@ -362,6 +477,7 @@ return {
           request = 'launch',
           program = pick_program,
           args = pick_args,
+          env = get_dap_env,
           cwd = '${workspaceFolder}',
           stopOnEntry = false,
         },
@@ -378,6 +494,7 @@ return {
           request = 'launch',
           program = pick_program,
           args = pick_args,
+          env = get_dap_env,
           cwd = '${workspaceFolder}',
           stopAtBeginningOfMainSubprogram = false,
         },

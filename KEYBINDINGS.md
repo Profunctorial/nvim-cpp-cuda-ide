@@ -22,6 +22,11 @@ Press `<Space>` and pause briefly in Neovim to browse all groups interactively v
 | `t` | `<Esc><Esc>` | Exit terminal mode back to Normal mode |
 | `n` | `za` / `zR` / `zM` / `zK` | Toggle fold / Open all folds / Close all folds / Peek fold (`nvim-ufo`) |
 | `n` / `v` | `gcc` / `gc` | Toggle line / block comment (`// ...` for C/C++/CUDA) |
+| `n` / `x` / `o` | `s` / `S` | **Flash Jump** / Flash Treesitter Select (`flash.nvim`) |
+| `n` / `v` | `gza` / `gzd` / `gzr` | Add / delete / replace surrounding pairs (`mini.surround`) |
+| `n` / `x` / `o` | `af`/`if`, `ac`/`ic`, `aa`/`ia`, `al`/`il` | Treesitter textobjects: function/kernel, class/struct, parameter, loop |
+| `n` | `]f`/`[f`, `]C`/`[C`, `]a`/`[a` | Jump to next / previous function, class/struct, or parameter |
+| `n` | `<leader>c>` / `<leader>c<` | Swap parameter under cursor with next / previous |
 | `n` / `v` | `<C-Space>` | Treesitter incremental selection: init / expand syntax node |
 | `v` | `<BS>` | Treesitter incremental selection: shrink syntax node |
 | `n` | `q` | Close analysis/PTX/SASS/IWYU scratch report window |
@@ -94,6 +99,8 @@ Press `<Space>` and pause briefly in Neovim to browse all groups interactively v
 | `n` / `x` | `gra` or `<leader>ca` | Code action (apply clang-tidy fix-its, add includes, etc.) |
 | `n` / `v` | `<leader>f` | Format buffer (`clang-format` / `cmake-format` / `stylua`) |
 | `n` | `<leader>ch` or `<A-o>` | **Switch Header / Source** (`.h`/`.hpp`/`.cuh` ↔ `.cpp`/`.cc`/`.cxx`/`.c`/`.cu`) — uses `clangd` first with automatic `src/`↔`include/` fallback |
+| `n` | `<leader>cI` / `<leader>cO` | **Call Hierarchy**: Incoming Calls ("who calls this?") / Outgoing Calls |
+| `n` | `<leader>cD` | **Generate Doxygen Docstring** (`/** @brief ... @param ... */` via `neogen`) |
 | `n` | `<leader>cA` | View Clang AST (`:ClangdAST`) |
 | `n` | `<leader>ci` | Show Clang symbol info (`:ClangdSymbolInfo`) |
 | `n` | `<leader>ct` | Show C++ type hierarchy (`:ClangdTypeHierarchy`) |
@@ -145,7 +152,26 @@ No second terminal required: run `make`, CMake, or `.vscode/tasks.json` directly
 | `n` | `<leader>bt` | `:CMakeSelectBuildType` | Select build type (`Debug`, `Release`, `RelWithDebInfo`, ...) |
 | `n` | `<leader>bs` | `:CMakeSelectBuildTarget` | Select CMake build target |
 | `n` | `<leader>bl` | `:CMakeSelectLaunchTarget` | Select CMake launch target |
+| `n` | `<leader>bT` | `:CMakeRunTest` | Run CMake CTest suite |
 | `n` | `<leader>bc` | `:CMakeClean` | Clean CMake build directory |
+
+---
+
+## Unit Testing (`neotest` + `neotest-gtest`)
+
+Run and debug individual GoogleTest (`TEST`, `TEST_F`, `TEST_P`) cases directly under your cursor with inline pass/fail status icons.
+
+| Mode | Keymap | Action |
+|---|---|---|
+| `n` | `<leader>nr` | Run nearest unit test under cursor |
+| `n` | `<leader>nf` | Run all unit tests in current file |
+| `n` | `<leader>nd` | **Debug nearest unit test under cursor** (`codelldb` via `nvim-dap`) |
+| `n` | `<leader>ns` | Toggle Neotest summary tree sidebar (press `C` on marked tests or `:ConfigureGtest` to assign executable) |
+| `n` | `<leader>nc` | Auto-configure all GoogleTest executables from CMake/CTest (`:ConfigureGtestAll`) |
+| `n` | `<leader>no` / `<leader>nO` | Open test output popup / Toggle test output panel |
+| `n` | `<leader>nw` | Watch current test file & re-run on save |
+| `n` | `<leader>nx` | Stop running test |
+| `n` | `]n` / `[n` | Jump to next / previous failed test |
 
 ---
 
@@ -161,9 +187,13 @@ Inline variable values appear automatically next to your code via **`nvim-dap-vi
 | `n` | `<F10>` or `<leader>dn` | Step Over (next) |
 | `n` | `<F11>` or `<leader>di` | Step Into |
 | `n` | `<F12>` or `<leader>do` | Step Out |
-| `n` | `<F9>` or `<leader>db` | Toggle breakpoint |
-| `n` | `<leader>dB` | Set conditional breakpoint (e.g. `threadIdx.x == 0 && blockIdx.x == 1`) |
-| `n` | `<leader>dl` | Set logpoint (prints message without stopping) |
+| `n` | `<F9>` or `<leader>db` | Toggle **persistent** breakpoint (saved across restarts) |
+| `n` | `<leader>dB` | Set persistent conditional breakpoint (e.g. `threadIdx.x == 0 && blockIdx.x == 1`) |
+| `n` | `<leader>dl` | Set persistent logpoint (prints message without stopping) |
+| `n` | `<leader>dC` | Clear all persisted breakpoints |
+| `n` | `<leader>dD` | Toggle **Disassembly View** (`nvim-dap-disasm` — host x86-64 & GPU SASS) |
+| `n` | `<leader>dE` | Set/toggle DAP environment vars (e.g. `CUDA_LAUNCH_BLOCKING=1`, `CUDA_VISIBLE_DEVICES=0`) |
+| `n` | `<leader>dJ` | Load `.vscode/launch.json` configurations (also auto-loaded per workspace) |
 | `n` | `<leader>dr` | Run to cursor |
 | `n` | `<leader>dR` | Restart debug session |
 | `n` | `<leader>dx` | Terminate debug session |
@@ -198,6 +228,11 @@ Inline variable values appear automatically next to your code via **`nvim-dap-vi
 | `n` | `<leader>ap` | `:CudaResourceUsage [sm_XX]` | Inspect NVCC `ptxas -v` registers/thread, shared mem, cmem & **lmem spills** |
 | `n` | `<leader>aP` | `:CudaViewPtx [sm_XX]` | Compile current `.cu` to **PTX** and view with Godbolt-style source sync |
 | `n` | `<leader>aS` | `:CudaViewSass [sm_XX]` | Compile current `.cu` to cubin & view **SASS** with inline source (`nvdisasm -gi -c`) |
+| `n` | `<leader>aA` | `:CppViewAsm [-O3]` | Compile current C/C++ file to **Intel assembly** (`-O3 -march=native`) with Godbolt-style `.loc` sync |
+| `n` | `<leader>aF` | `:ProfilePerf [bin]` | Profile CPU hardware counters (IPC, cache/branch misses) via `perf stat -d` |
+| `n` | `<leader>aV` | `:ProfileValgrind [tool] [bin]` | Run Valgrind (`memcheck`/`cachegrind`/`callgrind`/`massif`) on binary |
+| `n` | `<leader>aN` | `:CudaProfileNsys [bin]` | Profile GPU + CPU timeline via NVIDIA Nsight Systems (`nsys`) |
+| `n` | `<leader>aC` | `:CudaProfileNcu [bin]` | Profile CUDA kernel roofline/occupancy via NVIDIA Nsight Compute (`ncu`) |
 | `n` | `<leader>am` | `:CudaSanitizer memcheck` | Run NVIDIA `compute-sanitizer --tool memcheck` |
 | `n` | `<leader>ar` | `:CudaSanitizer racecheck` | Run NVIDIA `compute-sanitizer --tool racecheck` (shared mem races) |
 | `n` | `<leader>au` | `:CudaSanitizer initcheck` | Run NVIDIA `compute-sanitizer --tool initcheck` (uninitialized global mem) |
@@ -206,10 +241,11 @@ Inline variable values appear automatically next to your code via **`nvim-dap-vi
 
 ---
 
-## Git & Source Control (`gitsigns.nvim` + `diffview.nvim` + `Telescope`)
+## Git & Source Control (`gitsigns.nvim` + `diffview.nvim` + `neogit` + `git-conflict.nvim` + `Telescope`)
 
 | Mode | Keymap | Action |
 |---|---|---|
+| `n` | `<leader>gg` / `<leader>gC` | Open interactive **Neogit** status UI / Commit (`neogit`) |
 | `n` | `]c` / `[c` | Jump to next / previous git hunk |
 | `n` | `<leader>hs` | Stage hunk under cursor |
 | `n` | `<leader>hr` | Reset hunk under cursor |
@@ -222,7 +258,26 @@ Inline variable values appear automatically next to your code via **`nvim-dap-vi
 | `n` | `<leader>gq` | Close Git Diffview |
 | `n` | `<leader>gs` | Search modified Git files (`Telescope git_status`) |
 | `n` | `<leader>gc` | Browse Git commits (`Telescope git_commits`) |
+| `n` | `co` / `ct` / `cb` / `c0` | Merge conflict: Choose Ours / Theirs / Both / None (`git-conflict.nvim`) |
+| `n` | `]x` / `[x` / `<leader>gx` | Next / Previous merge conflict / List all conflicts in Quickfix |
 | `n` | `<leader>tb` | Toggle inline git blame virtual text |
+
+---
+
+## C++ & CUDA Inference Snippets (`LuaSnip`)
+
+Type trigger in Insert mode and press `<CR>` or `<Tab>` to expand and jump between placeholders:
+
+| Trigger | Expands To |
+|---|---|
+| `kernel` | `__global__ void` kernel with grid-stride loop |
+| `launch` | `blocks`/`threads` kernel launch + `CUDA_CHECK(cudaGetLastError())` + sync |
+| `cudacheck` | Thread-safe `CUDA_CHECK(call)` macro |
+| `cudatimer` | `cudaEvent_t` GPU latency timing block (ms) |
+| `shm` | `__shared__` memory tile + `__syncthreads()` |
+| `gtest` / `gtestf` | GoogleTest `TEST(Suite, Case)` / `TEST_F(Fixture, Case)` |
+| `bench` | High-resolution `std::chrono::steady_clock` C++ timer |
+| `torchop` | PyTorch `TORCH_LIBRARY` + `TORCH_LIBRARY_IMPL(..., CUDA, ...)` boilerplate |
 
 ---
 

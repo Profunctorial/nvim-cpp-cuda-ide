@@ -1340,9 +1340,145 @@ return {
       end, { nargs = '?', desc = 'Compile current .cu to cubin and view SASS disassembly' })
 
       -- =====================================================================
-      -- 7. NVIDIA compute-sanitizer Suite (memcheck, racecheck, initcheck, synccheck)
+      -- 6b. Host C++ Assembly & SIMD/Vectorization Viewer (Godbolt-style .loc sync)
+      -- =====================================================================
+      local function parse_cpp_asm_loc(lines)
+        local file_table = {}
+        for _, line in ipairs(lines) do
+          local fid, path = line:match '^%s*%.file%s+(%d+)%s+"([^"]+)"'
+          if fid and path then
+            file_table[tonumber(fid)] = normalize_path(path)
+          else
+            local fid2, dir2, name2 = line:match '^%s*%.file%s+(%d+)%s+"([^"]+)"%s+"([^"]+)"'
+            if fid2 and dir2 and name2 then
+              file_table[tonumber(fid2)] = normalize_path(dir2 .. '/' .. name2)
+            end
+          end
+        end
+
+        local asm_to_src = {}
+        local src_to_asm = {}
+        local current_loc = nil
+
+        local function record_src(loc, lnum)
+          src_to_asm[loc.file] = src_to_asm[loc.file] or {}
+          src_to_asm[loc.file][loc.line] = src_to_asm[loc.file][loc.line] or {}
+          table.insert(src_to_asm[loc.file][loc.line], lnum)
+        end
+
+        for i, line in ipairs(lines) do
+          local fid, lnum, col = line:match '^%s*%.loc%s+(%d+)%s+(%d+)%s*(%d*)'
+          if fid and lnum then
+            local resolved = file_table[tonumber(fid)]
+            if resolved then
+              current_loc = { file = resolved, line = tonumber(lnum), col = tonumber(col) or 0 }
+              asm_to_src[i] = current_loc
+            else
+              current_loc = nil
+            end
+          elseif line:match '^%s*%.cfi_endproc' or line:match '^%s*%.section%s' then
+            current_loc = nil
+          elseif current_loc and line:match '%S' and not line:match '^%s*[#%.]' and not line:match '^%s*[%w_%.]+:$' then
+            asm_to_src[i] = current_loc
+            record_src(current_loc, i)
+          end
+        end
+        return file_table, asm_to_src, src_to_asm
+      end
+
+      local function format_cpp_asm_lines(raw_lines)
+        local demangle_cache = {}
+        local out = {}
+        for _, raw in ipairs(raw_lines) do
+          local t = vim.trim(raw)
+          -- Strip noisy DWARF / CFI / metadata directives while keeping .file/.loc and instructions
+          local skip = t:match '^%.cfi_'
+            or t:match '^%.p2align'
+            or t:match '^%.addrsig'
+            or t:match '^%.ident'
+            or t:match '^%.size'
+            or t:match '^%.type'
+            or t:match '^%.Lfunc_'
+            or t:match '^%.Ltmp'
+            or t:match '^%.Ldebug_'
+            or t:match '^%.section%s+%.debug'
+            or t:match '^%.byte%s'
+            or t:match '^%.short%s'
+            or t:match '^%.long%s'
+            or t:match '^%.quad%s'
+            or t:match '^%.asciz%s'
+          if not skip then
+            local sym = t:match '^(_Z[%w_]+):'
+            if sym then
+              local demangled = demangle_symbol(sym, demangle_cache)
+              if demangled then
+                if #out > 0 and out[#out] ~= '' then
+                  table.insert(out, '')
+                end
+                table.insert(out, '# ' .. demangled)
+              end
+              table.insert(out, t)
+            else
+              table.insert(out, (raw:gsub('\t', '    '):gsub('%s+$', '')))
+            end
+          end
+        end
+        return out
+      end
+
+      vim.api.nvim_create_user_command('CppViewAsm', function(opts)
+        local file = vim.fn.expand '%:p'
+        if not (file:match '%.cpp$' or file:match '%.cc$' or file:match '%.cxx$' or file:match '%.c$') then
+          vim.notify('Open a C/C++ source file (.cpp/.cc/.cxx/.c) to inspect host assembly', vim.log.levels.WARN)
+          return
+        end
+        local src_win = vim.api.nvim_get_current_win()
+        local opt_flag = (opts.args ~= '' and opts.args) or '-O3'
+        local compiler = vim.fn.executable 'clang++' == 1 and 'clang++' or 'g++'
+        local tmp_asm = '/tmp/nvim_host_cpp.s'
+        local clang_args = build_clang_flags(file)
+        local cmd = {
+          compiler,
+          opt_flag,
+          '-march=native',
+          '-g',
+          '-S',
+          '-masm=intel',
+          '-fno-asynchronous-unwind-tables',
+          '-fno-exceptions',
+        }
+        vim.list_extend(cmd, clang_args)
+        vim.list_extend(cmd, { file, '-o', tmp_asm })
+
+        vim.notify('Compiling host C++ assembly (' .. compiler .. ' ' .. opt_flag .. ' -march=native)...', vim.log.levels.INFO)
+        vim.system(cmd, { text = true }, function(res)
+          vim.schedule(function()
+            if res.code ~= 0 then
+              local err = vim.split((res.stderr or '') .. '\n' .. (res.stdout or ''), '\n')
+              open_scratch('C++ ASM Compile Error', err, 'text')
+              return
+            end
+            local lines = format_cpp_asm_lines(vim.fn.readfile(tmp_asm))
+            local asm_buf, asm_win = open_scratch('ASM (' .. opt_flag .. '): ' .. vim.fn.fnamemodify(file, ':t'), lines, 'asm')
+            attach_disasm_loc(asm_buf, asm_win, src_win, lines, parse_cpp_asm_loc)
+          end)
+        end)
+      end, { nargs = '?', desc = 'Compile current C/C++ file to Intel assembly (-O3 -march=native) with Godbolt line sync' })
+
+      -- =====================================================================
+      -- 7. NVIDIA compute-sanitizer & Host/GPU Profiling Suite (perf, valgrind, nsys, ncu)
       -- =====================================================================
       local last_sanitizer_bin = nil
+
+      local function is_elf_binary(path)
+        local fd = vim.uv.fs_open(path, 'r', 438)
+        if not fd then
+          return false
+        end
+        local magic = vim.uv.fs_read(fd, 4, 0)
+        vim.uv.fs_close(fd)
+        return magic == '\127ELF'
+      end
 
       local function find_default_binary()
         local cwd = vim.fn.getcwd()
@@ -1352,6 +1488,7 @@ return {
           cwd .. '/build/release',
           cwd .. '/build/asan',
           cwd .. '/build',
+          cwd,
         }
         local best_path, best_mtime = nil, -1
         for _, dir in ipairs(dirs) do
@@ -1360,7 +1497,7 @@ return {
               if typ == 'file' and not name:match '%.[oa]$' and not name:match '%.so' and not name:match '%.txt$' and not name:match '%.json$' and not name:match '%.ninja$' and not name:match '^%.' then
                 local full = dir .. '/' .. name
                 local st = vim.uv.fs_stat(full)
-                if st and bit.band(st.mode, 73) ~= 0 then -- executable bit set (0111)
+                if st and bit.band(st.mode, 73) ~= 0 and is_elf_binary(full) then
                   local mtime = st.mtime and st.mtime.sec or 0
                   if mtime > best_mtime then
                     best_mtime = mtime
@@ -1420,6 +1557,92 @@ return {
       })
 
       -- =====================================================================
+      -- 7b. Host & GPU Profilers (perf, valgrind, NVIDIA nsys & ncu)
+      -- =====================================================================
+      local function prompt_profile_binary(label, explicit_bin, explicit_args)
+        local bin = explicit_bin
+        local args = explicit_args or ''
+        if not bin or bin == '' then
+          local default_bin = last_sanitizer_bin or find_default_binary()
+          bin = vim.fn.input('Binary for ' .. label .. ': ', default_bin, 'file')
+          if not bin or bin == '' then
+            return nil, nil
+          end
+          args = vim.fn.input('Binary arguments (optional): ') or ''
+        end
+        last_sanitizer_bin = bin
+        return bin, args
+      end
+
+      vim.api.nvim_create_user_command('ProfilePerf', function(opts)
+        if vim.fn.executable 'perf' ~= 1 then
+          vim.notify('perf not found in PATH', vim.log.levels.ERROR)
+          return
+        end
+        local fargs = opts.fargs or {}
+        local bin, extra = prompt_profile_binary('perf stat -d', fargs[1], #fargs > 1 and table.concat(vim.list_slice(fargs, 2), ' ') or '')
+        if not bin then
+          return
+        end
+        local cmd = string.format('perf stat -d %s %s', vim.fn.shellescape(bin), extra)
+        vim.cmd('botright 16split | terminal ' .. cmd)
+      end, { nargs = '*', complete = 'file', desc = 'Profile binary CPU counters (IPC, cache/branch misses) via perf stat -d' })
+
+      vim.api.nvim_create_user_command('ProfileValgrind', function(opts)
+        if vim.fn.executable 'valgrind' ~= 1 then
+          vim.notify('valgrind not found in PATH', vim.log.levels.ERROR)
+          return
+        end
+        local fargs = opts.fargs or {}
+        local tools = { memcheck = true, cachegrind = true, callgrind = true, massif = true, helgrind = true }
+        local tool = 'memcheck'
+        local bin_idx = 1
+        if fargs[1] and tools[fargs[1]] then
+          tool = fargs[1]
+          bin_idx = 2
+        end
+        local bin, extra = prompt_profile_binary(
+          'valgrind --tool=' .. tool,
+          fargs[bin_idx],
+          #fargs > bin_idx and table.concat(vim.list_slice(fargs, bin_idx + 1), ' ') or ''
+        )
+        if not bin then
+          return
+        end
+        local flags = (tool == 'memcheck') and '--leak-check=full --show-leak-kinds=all --track-origins=yes' or ''
+        local cmd = string.format('valgrind --tool=%s %s %s %s', tool, flags, vim.fn.shellescape(bin), extra)
+        vim.cmd('botright 18split | terminal ' .. cmd)
+      end, { nargs = '*', complete = 'file', desc = 'Run Valgrind (memcheck|cachegrind|callgrind|massif) on binary' })
+
+      vim.api.nvim_create_user_command('CudaProfileNsys', function(opts)
+        if vim.fn.executable 'nsys' ~= 1 then
+          vim.notify('NVIDIA Nsight Systems (nsys) not found in PATH — install nsight-systems or run on a CUDA toolkit node', vim.log.levels.WARN)
+          return
+        end
+        local fargs = opts.fargs or {}
+        local bin, extra = prompt_profile_binary('nsys profile --stats=true', fargs[1], #fargs > 1 and table.concat(vim.list_slice(fargs, 2), ' ') or '')
+        if not bin then
+          return
+        end
+        local cmd = string.format('nsys profile --stats=true --force-overwrite=true -o /tmp/nvim_nsys_report %s %s', vim.fn.shellescape(bin), extra)
+        vim.cmd('botright 18split | terminal ' .. cmd)
+      end, { nargs = '*', complete = 'file', desc = 'Profile GPU + CPU timeline & kernel summary via NVIDIA Nsight Systems (nsys)' })
+
+      vim.api.nvim_create_user_command('CudaProfileNcu', function(opts)
+        if vim.fn.executable 'ncu' ~= 1 then
+          vim.notify('NVIDIA Nsight Compute (ncu) not found in PATH — install nsight-compute or run on a CUDA toolkit node', vim.log.levels.WARN)
+          return
+        end
+        local fargs = opts.fargs or {}
+        local bin, extra = prompt_profile_binary('ncu --set basic', fargs[1], #fargs > 1 and table.concat(vim.list_slice(fargs, 2), ' ') or '')
+        if not bin then
+          return
+        end
+        local cmd = string.format('ncu --set basic %s %s', vim.fn.shellescape(bin), extra)
+        vim.cmd('botright 18split | terminal ' .. cmd)
+      end, { nargs = '*', complete = 'file', desc = 'Profile CUDA kernel roofline/occupancy via NVIDIA Nsight Compute (ncu)' })
+
+      -- =====================================================================
       -- 8. Bear compile_commands.json Generator (for Make / custom builds)
       -- =====================================================================
       vim.api.nvim_create_user_command('BearGenerate', function(opts)
@@ -1447,6 +1670,11 @@ return {
       vim.keymap.set('n', '<leader>ap', '<cmd>CudaResourceUsage<cr>', { desc = '[A]nalysis CUDA: [P]TXAS regs & lmem spills' })
       vim.keymap.set('n', '<leader>aP', '<cmd>CudaViewPtx<cr>', { desc = '[A]nalysis CUDA: View [P]TX assembly' })
       vim.keymap.set('n', '<leader>aS', '<cmd>CudaViewSass<cr>', { desc = '[A]nalysis CUDA: View [S]ASS disassembly' })
+      vim.keymap.set('n', '<leader>aA', '<cmd>CppViewAsm<cr>', { desc = '[A]nalysis C++: View Host [A]ssembly (Intel -O3)' })
+      vim.keymap.set('n', '<leader>aF', '<cmd>ProfilePerf<cr>', { desc = '[A]nalysis: CPU Per[F] Counters (perf stat)' })
+      vim.keymap.set('n', '<leader>aV', '<cmd>ProfileValgrind<cr>', { desc = '[A]nalysis: [V]algrind Memcheck / Leak Check' })
+      vim.keymap.set('n', '<leader>aN', '<cmd>CudaProfileNsys<cr>', { desc = '[A]nalysis CUDA: [N]sight Systems (nsys)' })
+      vim.keymap.set('n', '<leader>aC', '<cmd>CudaProfileNcu<cr>', { desc = '[A]nalysis CUDA: Nsight [C]ompute (ncu)' })
       vim.keymap.set('n', '<leader>am', '<cmd>CudaSanitizer memcheck<cr>', { desc = '[A]nalysis CUDA: compute-sanitizer [m]emcheck' })
       vim.keymap.set('n', '<leader>ar', '<cmd>CudaSanitizer racecheck<cr>', { desc = '[A]nalysis CUDA: compute-sanitizer [r]acecheck' })
       vim.keymap.set('n', '<leader>au', '<cmd>CudaSanitizer initcheck<cr>', { desc = '[A]nalysis CUDA: compute-sanitizer initcheck ([u]ninit)' })

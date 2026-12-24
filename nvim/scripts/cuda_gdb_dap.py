@@ -428,6 +428,7 @@ class CudaGdbDapAdapter:
                     "supportsRestartRequest": True,
                     "supportsTerminateRequest": True,
                     "supportsSetVariable": True,
+                    "supportsDisassembleRequest": True,
                 },
             )
             return
@@ -484,6 +485,10 @@ class CudaGdbDapAdapter:
 
         if cmd == "setVariable":
             self._handle_set_variable(req, args)
+            return
+
+        if cmd == "disassemble":
+            self._handle_disassemble(req, args)
             return
 
         if cmd == "continue":
@@ -586,6 +591,17 @@ class CudaGdbDapAdapter:
         if isinstance(prog_args, list) and prog_args:
             joined = " ".join(mi_quote(str(a)) for a in prog_args)
             self.mi_send(f"-exec-arguments {joined}")
+
+        # Apply environment variables (supports both dict `env` and VS Code list `environment`)
+        env_map = args.get("env")
+        if isinstance(env_map, dict):
+            for k, v in env_map.items():
+                self.mi_console(f"set environment {k} {v}")
+        env_list = args.get("environment")
+        if isinstance(env_list, list):
+            for item in env_list:
+                if isinstance(item, dict) and item.get("name"):
+                    self.mi_console(f"set environment {item['name']} {item.get('value', '')}")
 
         if args.get("breakOnKernelLaunch"):
             self.mi_send("-gdb-set cuda break_on_launch application")
@@ -698,6 +714,9 @@ class CudaGdbDapAdapter:
                     "line": line,
                     "column": 1,
                 }
+                addr = f.get("addr")
+                if addr:
+                    frame_obj["instructionPointerReference"] = str(addr)
                 if full:
                     frame_obj["source"] = {"name": os.path.basename(full), "path": full}
                 frames.append(frame_obj)
@@ -768,6 +787,33 @@ class CudaGdbDapAdapter:
             self.send_response(req, {"value": str(payload.get("value", value))})
         else:
             self.send_response(req, success=False, message=payload.get("msg", "Failed to set variable"))
+
+    def _handle_disassemble(self, req: dict[str, Any], args: dict[str, Any]) -> None:
+        mem_ref = str(args.get("memoryReference") or "$pc")
+        inst_offset = int(args.get("instructionOffset") or 0)
+        inst_count = max(1, int(args.get("instructionCount") or 32))
+        # Disassemble around memoryReference (both host x86-64 and GPU SASS when in CUDA kernel)
+        rclass, text = self.mi_console(f"disassemble {mem_ref}")
+        instructions: list[dict[str, Any]] = []
+        if rclass != "error" and text:
+            all_insns: list[dict[str, Any]] = []
+            cur_idx = 0
+            for raw_line in text.splitlines():
+                m = re.match(r"^\s*(=>)?\s*(0x[0-9a-fA-F]+)\s*(?:<([^>]+)>)?:\s*(.+)$", raw_line)
+                if m:
+                    if m.group(1):
+                        cur_idx = len(all_insns)
+                    addr = m.group(2)
+                    sym = m.group(3) or ""
+                    inst = m.group(4).strip()
+                    item: dict[str, Any] = {"address": addr, "instruction": inst}
+                    if sym:
+                        item["symbol"] = sym
+                    all_insns.append(item)
+            if all_insns:
+                start = max(0, cur_idx + inst_offset)
+                instructions = all_insns[start : start + inst_count]
+        self.send_response(req, {"instructions": instructions})
 
     def _refresh_cuda_focus(self, focus_text: str = "") -> None:
         text = focus_text

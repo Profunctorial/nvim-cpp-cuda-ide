@@ -401,6 +401,29 @@ hl('GrugFarResultsMatch', { fg = c.bg_dark, bg = c.nv_green_bright, bold = true 
 hl('GrugFarResultsMatchAdded', { fg = c.nv_green_bright, bg = c.diff_add, bold = true })
 hl('GrugFarResultsMatchRemoved', { fg = c.red, bg = c.diff_delete, strikethrough = true })
 
+-- Flash.nvim jump labels
+hl('FlashLabel', { fg = c.bg_dark, bg = c.nv_green_bright, bold = true })
+hl('FlashMatch', { fg = c.fg, bg = c.bg_search })
+hl('FlashCurrent', { fg = c.bg_dark, bg = c.cyan, bold = true })
+hl('FlashBackdrop', { fg = c.comment })
+
+-- Neotest unit test runner
+hl('NeotestPassed', { fg = c.nv_green, bold = true })
+hl('NeotestFailed', { fg = c.red, bold = true })
+hl('NeotestRunning', { fg = c.warn, bold = true })
+hl('NeotestSkipped', { fg = c.fg_muted })
+hl('NeotestFile', { fg = c.cyan, bold = true })
+hl('NeotestNamespace', { fg = c.purple })
+hl('NeotestFocused', { bg = c.bg_visual, bold = true })
+
+-- Git Conflict markers
+hl('GitConflictCurrent', { bg = '#172914' })
+hl('GitConflictCurrentLabel', { fg = c.bg_dark, bg = c.nv_green, bold = true })
+hl('GitConflictIncoming', { bg = '#132235' })
+hl('GitConflictIncomingLabel', { fg = c.bg_dark, bg = c.blue, bold = true })
+hl('GitConflictAncestor', { bg = '#241E12' })
+hl('GitConflictAncestorLabel', { fg = c.bg_dark, bg = c.warn, bold = true })
+
 -- ============================================================================
 -- Embedded Terminal ANSI Palette (synced with Alacritty)
 -- ============================================================================

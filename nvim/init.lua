@@ -32,7 +32,25 @@ vim.o.mouse = 'a'
 vim.o.showmode = false
 
 -- Sync clipboard between OS and Neovim (scheduled for fast startup)
+-- Automatically uses Neovim 0.11 native OSC 52 over SSH so yanking on remote GPU clusters
+-- (H100/B200 boxes) copies directly to your local machine clipboard without X11 forwarding.
 vim.schedule(function()
+  if (vim.env.SSH_TTY or vim.env.SSH_CONNECTION) and not vim.env.DISPLAY and not vim.env.WAYLAND_DISPLAY then
+    local ok, osc52 = pcall(require, 'vim.ui.clipboard.osc52')
+    if ok then
+      vim.g.clipboard = {
+        name = 'OSC 52',
+        copy = {
+          ['+'] = osc52.copy '+',
+          ['*'] = osc52.copy '*',
+        },
+        paste = {
+          ['+'] = osc52.paste '+',
+          ['*'] = osc52.paste '*',
+        },
+      }
+    end
+  end
   vim.o.clipboard = 'unnamedplus'
 end)
 
@@ -189,6 +207,7 @@ require('lazy').setup({
         { '<leader>d', group = '[D]ebug (CUDA-GDB / LLDB / GDB)' },
         { '<leader>g', group = '[G]it / Diffview' },
         { '<leader>h', group = 'Git [H]unk', mode = { 'n', 'v' } },
+        { '<leader>n', group = '[N]eotest / Unit Tests' },
         { '<leader>q', group = '[Q]uit / Session' },
         { '<leader>s', group = '[S]earch & Replace' },
         { '<leader>t', group = '[T]oggle' },
@@ -324,7 +343,18 @@ require('lazy').setup({
     'echasnovski/mini.nvim',
     config = function()
       require('mini.ai').setup { n_lines = 500 }
-      require('mini.surround').setup()
+      -- Use `gz*` prefix so `s` stays conflict-free for flash.nvim
+      require('mini.surround').setup {
+        mappings = {
+          add = 'gza',
+          delete = 'gzd',
+          find = 'gzf',
+          find_left = 'gzF',
+          highlight = 'gzh',
+          replace = 'gzr',
+          update_n_lines = 'gzn',
+        },
+      }
       require('mini.pairs').setup()
       require('mini.bufremove').setup()
     end,
@@ -336,6 +366,9 @@ require('lazy').setup({
     branch = 'master',
     build = ':TSUpdate',
     main = 'nvim-treesitter.configs',
+    dependencies = {
+      { 'nvim-treesitter/nvim-treesitter-textobjects', branch = 'master' },
+    },
     opts = {
       ensure_installed = {
         'bash',
@@ -370,6 +403,51 @@ require('lazy').setup({
           node_incremental = '<C-space>',
           scope_incremental = false,
           node_decremental = '<bs>',
+        },
+      },
+      textobjects = {
+        select = {
+          enable = true,
+          lookahead = true,
+          keymaps = {
+            ['af'] = { query = '@function.outer', desc = 'Select outer function / kernel' },
+            ['if'] = { query = '@function.inner', desc = 'Select inner function / kernel' },
+            ['ac'] = { query = '@class.outer', desc = 'Select outer class / struct' },
+            ['ic'] = { query = '@class.inner', desc = 'Select inner class / struct' },
+            ['aa'] = { query = '@parameter.outer', desc = 'Select outer parameter / argument' },
+            ['ia'] = { query = '@parameter.inner', desc = 'Select inner parameter / argument' },
+            ['al'] = { query = '@loop.outer', desc = 'Select outer loop' },
+            ['il'] = { query = '@loop.inner', desc = 'Select inner loop' },
+          },
+        },
+        move = {
+          enable = true,
+          set_jumps = true,
+          goto_next_start = {
+            [']f'] = { query = '@function.outer', desc = 'Next function / kernel start' },
+            [']C'] = { query = '@class.outer', desc = 'Next class / struct start' },
+            [']a'] = { query = '@parameter.inner', desc = 'Next parameter / argument' },
+          },
+          goto_next_end = {
+            [']F'] = { query = '@function.outer', desc = 'Next function / kernel end' },
+          },
+          goto_previous_start = {
+            ['[f'] = { query = '@function.outer', desc = 'Previous function / kernel start' },
+            ['[C'] = { query = '@class.outer', desc = 'Previous class / struct start' },
+            ['[a'] = { query = '@parameter.inner', desc = 'Previous parameter / argument' },
+          },
+          goto_previous_end = {
+            ['[F'] = { query = '@function.outer', desc = 'Previous function / kernel end' },
+          },
+        },
+        swap = {
+          enable = true,
+          swap_next = {
+            ['<leader>c>'] = { query = '@parameter.inner', desc = '[C]ode: Swap parameter with next' },
+          },
+          swap_previous = {
+            ['<leader>c<'] = { query = '@parameter.inner', desc = '[C]ode: Swap parameter with previous' },
+          },
         },
       },
     },

@@ -20,6 +20,7 @@ return {
             'rafamadriz/friendly-snippets',
             config = function()
               require('luasnip.loaders.from_vscode').lazy_load()
+              pcall(require, 'custom.snippets.cpp_cuda')
             end,
           },
         },
@@ -226,6 +227,8 @@ return {
           map('<leader>cr', vim.lsp.buf.rename, '[C]ode [R]ename')
           map('gra', vim.lsp.buf.code_action, '[G]oto Code [A]ction', { 'n', 'x' })
           map('<leader>ca', vim.lsp.buf.code_action, '[C]ode [A]ction', { 'n', 'x' })
+          map('<leader>cI', vim.lsp.buf.incoming_calls, 'Call Hierarchy: [I]ncoming Calls')
+          map('<leader>cO', vim.lsp.buf.outgoing_calls, 'Call Hierarchy: [O]utgoing Calls')
           map('K', vim.lsp.buf.hover, 'Hover Documentation')
 
           local client = vim.lsp.get_client_by_id(event.data.client_id)
@@ -583,6 +586,7 @@ return {
       { '<leader>bt', '<cmd>CMakeSelectBuildType<cr>', desc = '[B]uild: Select Build [T]ype' },
       { '<leader>bs', '<cmd>CMakeSelectBuildTarget<cr>', desc = '[B]uild: Select Build Target' },
       { '<leader>bl', '<cmd>CMakeSelectLaunchTarget<cr>', desc = '[B]uild: Select [L]aunch Target' },
+      { '<leader>bT', '<cmd>CMakeRunTest<cr>', desc = '[B]uild: Run CMake C[T]est Suite' },
       { '<leader>bc', '<cmd>CMakeClean<cr>', desc = '[B]uild: CMake [C]lean' },
     },
   },

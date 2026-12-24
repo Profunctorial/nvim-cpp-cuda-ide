@@ -483,6 +483,75 @@ return {
     },
   },
 
+  -- VS Code-style Inline Merge Conflict Resolution (co=ours, ct=theirs, cb=both, c0=none, ]x/[x=next/prev)
+  {
+    'akinsho/git-conflict.nvim',
+    version = '*',
+    event = 'BufReadPre',
+    opts = {
+      default_mappings = true,
+      default_commands = true,
+      disable_diagnostics = false,
+      list_opener = 'copen',
+    },
+    keys = {
+      { '<leader>gx', '<cmd>GitConflictListQf<cr>', desc = '[G]it: List Merge Conflicts (Quickfix)' },
+    },
+  },
+
+  -- Interactive Full Git UI (Magit-style staging, commits, branches, rebasing, cherry-pick, stash)
+  {
+    'NeogitOrg/neogit',
+    cmd = 'Neogit',
+    dependencies = {
+      'nvim-lua/plenary.nvim',
+      'sindrets/diffview.nvim',
+      'nvim-telescope/telescope.nvim',
+    },
+    opts = {
+      integrations = {
+        diffview = true,
+        telescope = true,
+      },
+    },
+    keys = {
+      { '<leader>gg', '<cmd>Neogit<cr>', desc = '[G]it: Open Neo[g]it Status UI' },
+      { '<leader>gC', '<cmd>Neogit commit<cr>', desc = '[G]it: [C]ommit (Neogit)' },
+    },
+  },
+
+  -- Fast 2-keystroke jump motion across visible code & Treesitter nodes
+  {
+    'folke/flash.nvim',
+    event = 'VeryLazy',
+    opts = {},
+    keys = {
+      { 's', mode = { 'n', 'x', 'o' }, function() require('flash').jump() end, desc = 'Flash Jump' },
+      { 'S', mode = { 'n', 'x', 'o' }, function() require('flash').treesitter() end, desc = 'Flash Treesitter Select' },
+      { 'r', mode = 'o', function() require('flash').remote() end, desc = 'Remote Flash' },
+      { 'R', mode = { 'o', 'x' }, function() require('flash').treesitter_search() end, desc = 'Flash Treesitter Search' },
+      { '<C-s>', mode = { 'c' }, function() require('flash').toggle() end, desc = 'Toggle Flash Search' },
+    },
+  },
+
+  -- One-keystroke Doxygen / Docstring generator (/** @brief ... @param ... @return ... */)
+  {
+    'danymat/neogen',
+    cmd = 'Neogen',
+    dependencies = { 'nvim-treesitter/nvim-treesitter' },
+    opts = {
+      snippet_engine = 'luasnip',
+      languages = {
+        c = { template = { annotation_convention = 'doxygen' } },
+        cpp = { template = { annotation_convention = 'doxygen' } },
+        cuda = { template = { annotation_convention = 'doxygen' } },
+      },
+    },
+    keys = {
+      { '<leader>cD', '<cmd>Neogen<cr>', desc = '[C]ode: Generate [D]oxygen Docstring' },
+    },
+  },
+
   -- VS Code-style Smart Code Folding (LSP + Treesitter with line count badge & peek)
   {
     'kevinhwang91/nvim-ufo',
