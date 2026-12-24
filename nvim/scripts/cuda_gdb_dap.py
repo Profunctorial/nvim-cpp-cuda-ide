@@ -282,7 +282,7 @@ class CudaGdbDapAdapter:
         assert self.proc and self.proc.stdout
         for raw in iter(self.proc.stdout.readline, b""):
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if not line or line == "(gdb)":
+            if not line or line.strip() == "(gdb)":
                 continue
             self._handle_mi_line(line)
         # Process exited

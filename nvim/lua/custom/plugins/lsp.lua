@@ -262,12 +262,156 @@ return {
 
           -- C++ / CUDA clangd-specific IDE actions
           if client and client.name == 'clangd' then
-            map('<leader>ch', '<cmd>ClangdSwitchSourceHeader<cr>', 'Switch [H]eader / Source (.h/.cuh <-> .cpp/.cu)')
             map('<leader>cA', '<cmd>ClangdAST<cr>', 'View Clang [A]ST')
             map('<leader>ci', '<cmd>ClangdSymbolInfo<cr>', 'Show Symbol [I]nfo')
             map('<leader>ct', '<cmd>ClangdTypeHierarchy<cr>', 'Show [T]ype Hierarchy')
             map('<leader>cm', '<cmd>ClangdMemoryUsage<cr>', 'Show clangd [M]emory Usage')
           end
+        end,
+      })
+
+      -- Smart Header <-> Source switching (.cpp/.cc/.cxx/.c/.cu <-> .h/.hpp/.hh/.hxx/.cuh)
+      -- Uses clangd's textDocument/switchSourceHeader first, with filesystem fallback
+      -- so it also works in plain Makefile projects without compile_commands.json.
+      local source_exts = { 'cpp', 'cc', 'cxx', 'cu', 'c', 'mm', 'm' }
+      local header_exts = { 'h', 'hpp', 'hh', 'hxx', 'cuh', 'inl' }
+
+      local function fallback_switch_source_header(path)
+        local ext = vim.fn.fnamemodify(path, ':e'):lower()
+        local stem = vim.fn.fnamemodify(path, ':t:r')
+        local dir = vim.fn.fnamemodify(path, ':h')
+        if stem == '' then
+          return nil
+        end
+
+        local target_exts
+        if vim.tbl_contains(source_exts, ext) then
+          target_exts = (ext == 'cu') and { 'cuh', 'h', 'hpp', 'hh', 'hxx' } or header_exts
+        elseif vim.tbl_contains(header_exts, ext) then
+          target_exts = (ext == 'cuh') and { 'cu', 'cpp', 'cc', 'cxx', 'c' } or source_exts
+        else
+          return nil
+        end
+
+        -- 1. Check same directory and mirrored src/ <-> include/ sibling directories
+        local root = vim.fs.root(path, { 'compile_commands.json', 'CMakeLists.txt', 'Makefile', '.clangd', '.git' })
+          or vim.fn.getcwd()
+        local candidate_dirs = { dir }
+        local rel = path:sub(1, #root + 1) == (root .. '/') and path:sub(#root + 2) or ''
+        local rel_dir = vim.fn.fnamemodify(rel, ':h')
+
+        local swap_pairs = {
+          { '^src/', 'include/' },
+          { '^src$', 'include' },
+          { '^source/', 'include/' },
+          { '^source$', 'include' },
+          { '^cuda/', 'include/' },
+          { '^cuda$', 'include' },
+          { '^kernels/', 'include/' },
+          { '^kernels$', 'include' },
+          { '^include/', 'src/' },
+          { '^include$', 'src' },
+          { '^inc/', 'src/' },
+          { '^inc$', 'src' },
+        }
+        for _, pair in ipairs(swap_pairs) do
+          if rel_dir:match(pair[1]) then
+            local swapped = rel_dir:gsub(pair[1], pair[2], 1)
+            table.insert(candidate_dirs, root .. '/' .. swapped)
+          end
+        end
+        for _, sub in ipairs { 'include', 'inc', 'src', 'source', 'cuda', 'kernels' } do
+          table.insert(candidate_dirs, root .. '/' .. sub)
+        end
+
+        local seen_dirs = {}
+        for _, d in ipairs(candidate_dirs) do
+          if not seen_dirs[d] and vim.fn.isdirectory(d) == 1 then
+            seen_dirs[d] = true
+            for _, te in ipairs(target_exts) do
+              local cand = d .. '/' .. stem .. '.' .. te
+              if vim.fn.filereadable(cand) == 1 then
+                return cand
+              end
+            end
+          end
+        end
+
+        -- 2. Recursive fallback inside project root (skipping build/.git/.cache)
+        local target_names = {}
+        for _, te in ipairs(target_exts) do
+          target_names[stem .. '.' .. te] = true
+        end
+        local skip = { build = true, ['.git'] = true, ['.cache'] = true, node_modules = true }
+        local found = nil
+        local function walk(d, depth)
+          if found or depth > 5 then
+            return
+          end
+          for name, typ in vim.fs.dir(d) do
+            if typ == 'file' and target_names[name] then
+              found = d .. '/' .. name
+              return
+            elseif typ == 'directory' and not skip[name] then
+              walk(d .. '/' .. name, depth + 1)
+              if found then
+                return
+              end
+            end
+          end
+        end
+        walk(root, 0)
+        return found
+      end
+
+      local function smart_switch_source_header()
+        local bufnr = vim.api.nvim_get_current_buf()
+        local path = vim.api.nvim_buf_get_name(bufnr)
+        if path == '' then
+          return
+        end
+        local clients = vim.lsp.get_clients { bufnr = bufnr, name = 'clangd' }
+        local client = clients[1]
+        if client then
+          local params = vim.lsp.util.make_text_document_params(bufnr)
+          client:request('textDocument/switchSourceHeader', params, function(err, result)
+            if not err and result and result ~= '' then
+              vim.cmd.edit(vim.uri_to_fname(result))
+              return
+            end
+            local fallback = fallback_switch_source_header(path)
+            if fallback then
+              vim.cmd.edit(vim.fn.fnameescape(fallback))
+            else
+              vim.notify('Corresponding header/source file not found', vim.log.levels.WARN)
+            end
+          end, bufnr)
+        else
+          local fallback = fallback_switch_source_header(path)
+          if fallback then
+            vim.cmd.edit(vim.fn.fnameescape(fallback))
+          else
+            vim.notify('Corresponding header/source file not found', vim.log.levels.WARN)
+          end
+        end
+      end
+
+      vim.api.nvim_create_user_command('SwitchSourceHeader', smart_switch_source_header, {
+        desc = 'Switch between C/C++/CUDA header and source file',
+      })
+
+      vim.api.nvim_create_autocmd('FileType', {
+        pattern = { 'c', 'cpp', 'cuda', 'objc', 'objcpp' },
+        group = vim.api.nvim_create_augroup('cpp-cuda-switch-header', { clear = true }),
+        callback = function(ev)
+          vim.keymap.set('n', '<leader>ch', smart_switch_source_header, {
+            buffer = ev.buf,
+            desc = 'Switch [H]eader / Source (.h/.cuh <-> .cpp/.cc/.cu)',
+          })
+          vim.keymap.set('n', '<A-o>', smart_switch_source_header, {
+            buffer = ev.buf,
+            desc = 'Switch Header / Source (VS Code Alt+O)',
+          })
         end,
       })
 

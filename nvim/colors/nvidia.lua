@@ -371,6 +371,35 @@ hl('DapUIWatchesError', { fg = c.red })
 hl('DapUIBreakpointsPath', { fg = c.cyan })
 hl('DapUIBreakpointsInfo', { fg = c.nv_green })
 hl('DapUIBreakpointsCurrentLine', { fg = c.nv_green_bright, bold = true })
+hl('NvimDapVirtualText', { fg = c.teal, bg = '#132022', italic = true })
+hl('NvimDapVirtualTextChanged', { fg = c.nv_green_bright, bg = '#1C2B10', bold = true, italic = true })
+hl('NvimDapVirtualTextError', { fg = c.red, bg = '#241416', bold = true })
+hl('NvimDapVirtualTextInfo', { fg = c.info, bg = '#131E29' })
+
+-- Indent Blankline (VS Code indent guides + active scope)
+hl('IblIndent', { fg = '#1E2428' })
+hl('IblScope', { fg = c.nv_green_dim })
+
+-- nvim-ufo Code Folding badge
+hl('UfoFoldedEllipsis', { fg = c.nv_green, bg = c.bg_float, bold = true })
+
+-- Dropbar Breadcrumbs
+hl('DropBarMenuNormalFloat', { fg = c.fg, bg = c.bg_float })
+hl('DropBarMenuHoverEntry', { bg = c.bg_visual, bold = true })
+hl('DropBarMenuHoverIcon', { fg = c.nv_green_bright, bg = c.bg_visual })
+hl('DropBarCurrentContext', { fg = c.nv_green, bold = true })
+
+-- Overseer Task Status
+hl('OverseerRUNNING', { fg = c.blue, bold = true })
+hl('OverseerSUCCESS', { fg = c.nv_green, bold = true })
+hl('OverseerFAILURE', { fg = c.red, bold = true })
+hl('OverseerCANCELED', { fg = c.warn })
+
+-- GrugFar Search & Replace
+hl('GrugFarResultsHeader', { fg = c.nv_green, bold = true })
+hl('GrugFarResultsMatch', { fg = c.bg_dark, bg = c.nv_green_bright, bold = true })
+hl('GrugFarResultsMatchAdded', { fg = c.nv_green_bright, bg = c.diff_add, bold = true })
+hl('GrugFarResultsMatchRemoved', { fg = c.red, bg = c.diff_delete, strikethrough = true })
 
 -- ============================================================================
 -- Embedded Terminal ANSI Palette (synced with Alacritty)

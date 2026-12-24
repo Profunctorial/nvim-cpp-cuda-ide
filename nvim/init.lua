@@ -54,6 +54,16 @@ vim.o.cursorline = true
 vim.o.scrolloff = 10
 vim.o.confirm = true
 vim.o.termguicolors = true
+vim.o.laststatus = 3
+
+-- Smart code folding defaults (powered by nvim-ufo)
+vim.o.foldcolumn = '1'
+vim.o.foldlevel = 99
+vim.o.foldlevelstart = 99
+vim.o.foldenable = true
+
+-- Parse NVCC errors (file.cu(42): error: ...) alongside GCC/Clang/Make in :make & Overseer
+vim.o.errorformat = '%f(%l): %t%*[^:]: %m,%f(%l): catastrophic %trror: %m,' .. vim.o.errorformat
 
 -- C++/CUDA sensible default indentation (guess-indent adapts to existing files)
 vim.o.expandtab = true
@@ -65,7 +75,7 @@ vim.o.softtabstop = 4
 vim.keymap.set('n', '<Esc>', '<cmd>nohlsearch<CR>')
 
 -- Diagnostic keymaps
-vim.keymap.set('n', '<leader>q', vim.diagnostic.setloclist, { desc = 'Open diagnostic [Q]uickfix list' })
+vim.keymap.set('n', '<leader>xd', vim.diagnostic.setloclist, { desc = 'Open buffer [D]iagnostics in location list' })
 vim.keymap.set('n', '[d', function()
   vim.diagnostic.jump { count = -1, float = true }
 end, { desc = 'Go to previous [D]iagnostic' })
@@ -174,11 +184,13 @@ require('lazy').setup({
       },
       spec = {
         { '<leader>a', group = '[A]nalysis & CUDA Tools' },
-        { '<leader>b', group = '[B]uild / CMake' },
+        { '<leader>b', group = '[B]uild / CMake / Buffers' },
         { '<leader>c', group = '[C]ode / C++ / CUDA' },
         { '<leader>d', group = '[D]ebug (CUDA-GDB / LLDB / GDB)' },
+        { '<leader>g', group = '[G]it / Diffview' },
         { '<leader>h', group = 'Git [H]unk', mode = { 'n', 'v' } },
-        { '<leader>s', group = '[S]earch' },
+        { '<leader>q', group = '[Q]uit / Session' },
+        { '<leader>s', group = '[S]earch & Replace' },
         { '<leader>t', group = '[T]oggle' },
         { '<leader>x', group = 'Diagnostics / Trouble' },
       },
@@ -202,7 +214,34 @@ require('lazy').setup({
       { 'nvim-tree/nvim-web-devicons', enabled = vim.g.have_nerd_font },
     },
     config = function()
+      local actions = require 'telescope.actions'
+      local open_with_trouble = function(...)
+        return require('trouble.sources.telescope').open(...)
+      end
+
       require('telescope').setup {
+        defaults = {
+          file_ignore_patterns = {
+            '^%.git/',
+            '^build/',
+            '^%.cache/',
+            '%.o$',
+            '%.a$',
+            '%.so$',
+            '%.cubin$',
+            '%.fatbin$',
+          },
+          mappings = {
+            i = {
+              ['<C-j>'] = actions.move_selection_next,
+              ['<C-k>'] = actions.move_selection_previous,
+              ['<C-q>'] = open_with_trouble,
+            },
+            n = {
+              ['<C-q>'] = open_with_trouble,
+            },
+          },
+        },
         extensions = {
           ['ui-select'] = {
             require('telescope.themes').get_dropdown(),
@@ -222,6 +261,11 @@ require('lazy').setup({
       vim.keymap.set('n', '<leader>sd', builtin.diagnostics, { desc = '[S]earch [D]iagnostics' })
       vim.keymap.set('n', '<leader>sr', builtin.resume, { desc = '[S]earch [R]esume' })
       vim.keymap.set('n', '<leader>s.', builtin.oldfiles, { desc = '[S]earch Recent Files' })
+      vim.keymap.set('n', '<leader>so', builtin.lsp_document_symbols, { desc = '[S]earch Document [O]utline / Symbols' })
+      vim.keymap.set('n', '<leader>sS', builtin.lsp_dynamic_workspace_symbols, { desc = '[S]earch Workspace [S]ymbols' })
+      vim.keymap.set('n', '<leader>st', '<cmd>TodoTelescope<cr>', { desc = '[S]earch [T]ODO / FIXME Comments' })
+      vim.keymap.set('n', '<leader>gs', builtin.git_status, { desc = '[G]it [S]tatus (Telescope)' })
+      vim.keymap.set('n', '<leader>gc', builtin.git_commits, { desc = '[G]it [C]ommits (Telescope)' })
       vim.keymap.set('n', '<leader><leader>', builtin.buffers, { desc = '[ ] Find existing buffers' })
 
       vim.keymap.set('n', '<leader>/', function()
@@ -230,6 +274,13 @@ require('lazy').setup({
           previewer = false,
         })
       end, { desc = '[/] Fuzzily search in current buffer' })
+
+      vim.keymap.set('n', '<leader>s/', function()
+        builtin.live_grep {
+          grep_open_files = true,
+          prompt_title = 'Live Grep in Open Files',
+        }
+      end, { desc = '[S]earch [/] in Open Files' })
 
       vim.keymap.set('n', '<leader>sn', function()
         builtin.find_files { cwd = vim.fn.stdpath 'config' }
@@ -275,12 +326,7 @@ require('lazy').setup({
       require('mini.ai').setup { n_lines = 500 }
       require('mini.surround').setup()
       require('mini.pairs').setup()
-
-      local statusline = require 'mini.statusline'
-      statusline.setup { use_icons = vim.g.have_nerd_font }
-      statusline.section_location = function()
-        return '%2l:%-2v'
-      end
+      require('mini.bufremove').setup()
     end,
   },
 

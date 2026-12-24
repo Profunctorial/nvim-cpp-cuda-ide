@@ -67,6 +67,7 @@ return {
       { '<leader>dR', function() require('dap').restart() end, desc = '[D]ebug: [R]estart' },
       { '<leader>dx', function() require('dap').terminate() end, desc = '[D]ebug: Terminate' },
       { '<leader>du', function() require('dapui').toggle() end, desc = '[D]ebug: Toggle [U]I' },
+      { '<leader>dv', '<cmd>DapVirtualTextToggle<cr>', desc = '[D]ebug: Toggle [V]irtual Text' },
       {
         '<leader>de',
         function()
@@ -236,6 +237,16 @@ return {
       local last_program = nil
       local last_args = ''
 
+      local function is_elf_binary(path)
+        local fd = vim.uv.fs_open(path, 'r', 438)
+        if not fd then
+          return false
+        end
+        local magic = vim.uv.fs_read(fd, 4, 0)
+        vim.uv.fs_close(fd)
+        return magic == '\127ELF'
+      end
+
       local function find_default_binary()
         local cwd = vim.fn.getcwd()
         local dirs = {
@@ -244,6 +255,7 @@ return {
           cwd .. '/build/release',
           cwd .. '/build/asan',
           cwd .. '/build',
+          cwd,
         }
         local best_path, best_mtime = nil, -1
         for _, dir in ipairs(dirs) do
@@ -260,7 +272,7 @@ return {
               then
                 local full = dir .. '/' .. name
                 local st = vim.uv.fs_stat(full)
-                if st and bit.band(st.mode, 73) ~= 0 then
+                if st and bit.band(st.mode, 73) ~= 0 and is_elf_binary(full) then
                   local mtime = st.mtime and st.mtime.sec or 0
                   if mtime > best_mtime then
                     best_mtime = mtime
